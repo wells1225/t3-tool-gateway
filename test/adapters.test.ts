@@ -5,7 +5,8 @@ import { basename, dirname, join } from 'node:path';
 import test, { describe } from 'node:test';
 import type { AdapterContext, Platform } from '../src/contracts/index.ts';
 import { BuiltinAdapterRegistry, buildClipArgs, buildFfmpegRecordArgs, buildKeyframeArgs, findExecutable, isPrivateMatch, makeArtifactPath } from '../src/adapters/index.ts';
-import { buildPsArgs, execFileAsync } from '../src/adapters/exec.ts';
+import { buildPsArgs, execFileAsync, runPowerShellJson } from '../src/adapters/exec.ts';
+import { PS_LOAD_NATIVE, PS_PRIVATE_GUARD, privateAppsEnv } from '../src/adapters/win32-native.ts';
 import { keyframeTimestamps } from '../src/adapters/media.ts';
 import { buildDarwinNotifyArgs, buildLinuxNotifyArgs } from '../src/adapters/notify.ts';
 import { parseSystemProfilerDisplays, parseXrandr, readPngSize, ScreenRecorderManager } from '../src/adapters/screen.ts';
@@ -334,6 +335,20 @@ describe('live Windows adapters', { skip: process.platform !== 'win32' }, () => 
       assert.ok(second.ok, second.error);
       const remaining = (second.data as { windows: WindowInfo[] }).windows;
       assert.equal(remaining.some((w) => isPrivateMatch(w.processName, [victim.processName]) || isPrivateMatch(w.title, [victim.processName])), false);
+    }));
+
+  test('the in-process PowerShell guard flags a real private window and only that', () =>
+    withTempDir(async (dir) => {
+      const listed = await registry.execute('window.list', {}, makeCtx('win32', dir, []));
+      assert.ok(listed.ok, listed.error);
+      const target = (listed.data as { windows: WindowInfo[] }).windows.find((w) => w.processName.length > 0);
+      if (!target) return;
+      const probe = `${PS_LOAD_NATIVE}${PS_PRIVATE_GUARD}
+ConvertTo-Json -InputObject @{ private = [bool](Test-TtgPrivate ([IntPtr][int64]$env:TTG_HWND)); entries = $ttgPrivate.Count } -Compress`;
+      const run = (apps: readonly string[]) =>
+        runPowerShellJson(probe, { timeoutMs: 60_000, env: { TTG_HWND: target.handle, TTG_PRIVATE_APPS: privateAppsEnv(apps) } });
+      assert.deepEqual(await run(['zz-no-match', target.processName.toUpperCase()]), { ok: true, value: { private: true, entries: 2 } });
+      assert.deepEqual(await run(['zz-no-match']), { ok: true, value: { private: false, entries: 1 } });
     }));
 
   test('desktop.capabilities returns structured health entries', () =>

@@ -155,6 +155,7 @@ if ($env:TTG_HWND) {
   $h = [IntPtr][int64]$env:TTG_HWND
   if (-not [TtgNative]::IsWindow($h)) { throw 'The target window no longer exists.' }
   if (Test-TtgPrivate $h) { ConvertTo-Json -InputObject @{ refused = $true } -Compress; exit 0 }
+  if ([TtgNative]::IsIconic($h)) { throw 'The target window is minimized. Restore it with window.focus first.' }
   $r = [TtgNative]::Describe($h)
   if ($r.Width -le 0 -or $r.Height -le 0) { throw 'The target window has no visible area.' }
   $x = $r.X; $y = $r.Y; $w = $r.Width; $hgt = $r.Height
@@ -163,7 +164,18 @@ if ($env:TTG_HWND) {
   $hdc = $g.GetHdc()
   $printed = [TtgNative]::PrintWindow($h, $hdc, 2)
   $g.ReleaseHdc($hdc)
-  if (-not $printed) { throw 'PrintWindow failed for the target window.' }
+  # PrintWindow renders only this window, so overlapping (possibly private) windows never leak in.
+  # Some GPU-composited apps come back all black; then only an unobstructed foreground window may be read from the screen.
+  $black = $true
+  for ($sx = 1; $sx -le 15 -and $black; $sx++) {
+    for ($sy = 1; $sy -le 15 -and $black; $sy++) {
+      if (($bmp.GetPixel([int](($w - 1) * $sx / 16), [int](($hgt - 1) * $sy / 16)).ToArgb() -band 0xFFFFFF) -ne 0) { $black = $false }
+    }
+  }
+  if (-not $printed -or $black) {
+    if ([TtgNative]::GetForegroundWindow() -ne $h) { throw 'This window could not be captured off-screen. Focus it with window.focus and retry.' }
+    $g.CopyFromScreen($x, $y, 0, 0, $bmp.Size)
+  }
 } else {
   if ($env:TTG_REGION_W) {
     $x = [int]$env:TTG_REGION_X; $y = [int]$env:TTG_REGION_Y; $w = [int]$env:TTG_REGION_W; $hgt = [int]$env:TTG_REGION_H
