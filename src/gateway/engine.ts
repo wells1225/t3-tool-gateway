@@ -551,7 +551,19 @@ export class GatewayEngine {
       };
     }
 
-    const guarded = guardToolOutput(redactJsonValue(rawData), {
+    const clipboardRedacted =
+      tool.id === 'clipboard.read' && isPlainRecord(rawData) && rawData['redacted'] === true;
+    const redactedPayload = redactJsonValue(rawData);
+    let preRedacted = clipboardRedacted;
+    if (!preRedacted) {
+      try {
+        preRedacted = JSON.stringify(rawData) !== JSON.stringify(redactedPayload);
+      } catch {
+        preRedacted = false;
+      }
+    }
+
+    const guarded = guardToolOutput(redactedPayload, {
       artifactsDir: this.artifactsDir,
       toolId: tool.id,
       maxInlineChars: MAX_INLINE_OUTPUT_CHARS,
@@ -578,7 +590,7 @@ export class GatewayEngine {
       data: guarded.inlinePayload,
       spilled: guarded.spilled,
       ...(guarded.artifactPath !== undefined ? { artifactPath: guarded.artifactPath } : {}),
-      redacted: guarded.redacted,
+      redacted: preRedacted || guarded.redacted,
       ...(artifacts !== undefined ? { artifacts } : {}),
       durationMs: Date.now() - started,
     };

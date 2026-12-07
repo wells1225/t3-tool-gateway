@@ -13,6 +13,8 @@ import {
 } from '../contracts/index.ts';
 import type { ApprovalRequestId, LeaseId, PackId, ToolCategory, ToolId } from '../contracts/index.ts';
 import type { GatewayEngine, GatewayEvent } from '../gateway/engine.ts';
+import { dispatchGatewayMcpTool } from '../mcp/server.ts';
+import type { GatewayDispatchResult } from '../mcp/server.ts';
 import {
   applySecurityHeaders,
   guardLoopbackRequest,
@@ -158,98 +160,23 @@ function parseDecision(body: JsonBody): ApprovalDecision {
 // MCP dispatch: the five gateway operations, for the stdio bridge.
 // ---------------------------------------------------------------------------
 
-interface DispatchResult {
-  readonly ok: boolean;
-  readonly result: unknown;
-  readonly isError: boolean;
-}
-
 const GATEWAY_TOOLS: ReadonlySet<unknown> = new Set(['tool_search', 'tool_describe', 'tool_call', 'tool_request', 'tool_status']);
 
 /**
  * The bridge's own mistakes (unknown tool, malformed envelope) are HTTP 400s.
  * An agent's bad arguments to a known tool come back inside the envelope, as
- * an MCP tool error the agent can read and correct.
+ * an MCP tool error the agent can read and correct, via the shared MCP dispatcher.
  */
-async function dispatchMcpTool(engine: GatewayEngine, body: JsonBody): Promise<DispatchResult> {
+async function dispatchMcpTool(engine: GatewayEngine, body: JsonBody): Promise<GatewayDispatchResult> {
   const tool = body['tool'];
   if (!GATEWAY_TOOLS.has(tool)) throw new HttpError(400, `Unknown gateway tool "${String(tool)}"`);
   const args = optionalArgs(body, 'args');
   const clientSessionId = optionalString(body, 'clientSessionId');
   const projectPath = optionalString(body, 'projectPath');
-  try {
-    return await runGatewayTool(engine, tool as string, args, projectPath, clientSessionId);
-  } catch (error) {
-    if (error instanceof HttpError && error.status === 400) {
-      return { ok: false, result: { error: `Invalid arguments for ${String(tool)}: ${error.message}` }, isError: true };
-    }
-    throw error;
-  }
-}
-
-async function runGatewayTool(
-  engine: GatewayEngine,
-  tool: string,
-  args: JsonBody,
-  projectPath: string | undefined,
-  clientSessionId: string | undefined,
-): Promise<DispatchResult> {
-  const session = clientSessionId !== undefined ? { clientSessionId } : {};
-  switch (tool) {
-    case 'tool_search': {
-      const category = optionalString(args, 'category');
-      const riskMax = args['riskMax'];
-      const limit = optionalNumber(args, 'limit');
-      const hits = engine.search({
-        query: optionalString(args, 'query') ?? '',
-        ...(category !== undefined ? { category: category as ToolCategory } : {}),
-        ...(isRiskTier(riskMax) ? { riskMax } : {}),
-        ...(limit !== undefined ? { limit } : {}),
-      });
-      return { ok: true, result: { hits, totalReturned: hits.length }, isError: false };
-    }
-    case 'tool_describe': {
-      const toolId = optionalString(args, 'toolId') ?? '';
-      const desc = engine.describe(toolId);
-      if (desc === null) {
-        return {
-          ok: false,
-          result: { error: `Unknown tool "${toolId}". Run tool_search to discover available tools.` },
-          isError: true,
-        };
-      }
-      return { ok: true, result: desc, isError: false };
-    }
-    case 'tool_call': {
-      const reason = optionalString(args, 'reason');
-      const timeoutMs = optionalNumber(args, 'timeoutMs');
-      const res = await engine.call({
-        toolId: optionalString(args, 'toolId') ?? '',
-        args: optionalArgs(args, 'args'),
-        ...(reason !== undefined ? { reason } : {}),
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-        ...(projectPath !== undefined ? { projectPath } : {}),
-        ...session,
-      });
-      return { ok: res.ok, result: res, isError: !res.ok };
-    }
-    case 'tool_request': {
-      const durationMinutes = optionalNumber(args, 'durationMinutes');
-      const res = await engine.requestPack({
-        packId: optionalString(args, 'packId') ?? '',
-        reason: optionalString(args, 'reason') ?? 'Requested by agent',
-        ...(durationMinutes !== undefined ? { durationMinutes } : {}),
-        ...session,
-      });
-      return { ok: res.ok, result: res, isError: !res.ok };
-    }
-    case 'tool_status': {
-      const snap = await engine.status(args['includeCapabilities'] !== false);
-      return { ok: true, result: snap, isError: false };
-    }
-    default:
-      throw new Error(`Unreachable gateway tool "${tool}"`);
-  }
+  return dispatchGatewayMcpTool(engine, tool as string, args, {
+    ...(clientSessionId !== undefined ? { clientSessionId } : {}),
+    ...(projectPath !== undefined ? { projectPath } : {}),
+  });
 }
 
 // ---------------------------------------------------------------------------

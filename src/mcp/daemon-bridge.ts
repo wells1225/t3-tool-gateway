@@ -119,7 +119,7 @@ function readApiToken(stateDir: string): string | null {
 
 function loopbackHttp(
   port: number,
-  method: 'GET' | 'POST',
+  method: 'GET' | 'POST' | 'DELETE',
   path: string,
   headers: Readonly<Record<string, string>>,
   body: string | undefined,
@@ -211,8 +211,9 @@ function errorDetail(body: string, token: string): string {
   return scrub(body.trim(), token);
 }
 
-async function postToDaemon(
+async function sendToDaemon(
   stateDir: string,
+  method: 'POST' | 'DELETE',
   path: string,
   payload: unknown,
   timeoutMs: number,
@@ -234,12 +235,19 @@ async function postToDaemon(
     };
   }
 
+  const body = payload === undefined ? undefined : JSON.stringify(payload);
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/json',
+    ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+  };
+
   const outcome = await loopbackHttp(
     info.port,
-    'POST',
+    method,
     path,
-    { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'application/json' },
-    JSON.stringify(payload),
+    headers,
+    body,
     timeoutMs,
     signal,
   );
@@ -258,6 +266,43 @@ async function postToDaemon(
     case 'failed':
       return { kind: 'failed', error: `Lost the connection to the T3 Tool Gateway daemon at ${where} mid-call. The call may have run.` };
   }
+}
+
+async function postToDaemon(
+  stateDir: string,
+  path: string,
+  payload: unknown,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+): Promise<DaemonPost> {
+  return sendToDaemon(stateDir, 'POST', path, payload, timeoutMs, signal);
+}
+
+export type DaemonApiOutcome =
+  | { readonly reachable: false }
+  | { readonly reachable: true; readonly ok: boolean; readonly status?: number; readonly result: unknown };
+
+export async function requestDaemonApi(
+  stateDir: string,
+  method: 'POST' | 'DELETE',
+  path: string,
+  payload?: unknown,
+  timeoutMs = 30_000,
+): Promise<DaemonApiOutcome> {
+  const sent = await sendToDaemon(stateDir, method, path, payload, timeoutMs, undefined);
+  if (sent.kind === 'unreachable') return { reachable: false };
+  if (sent.kind === 'failed') return { reachable: true, ok: false, result: { error: sent.error } };
+  const ok = sent.status >= 200 && sent.status <= 299;
+  if (!ok) {
+    return { reachable: true, ok: false, status: sent.status, result: { error: errorDetail(sent.body, sent.token) || `HTTP ${sent.status}` } };
+  }
+  let result: unknown = null;
+  try {
+    result = redactJsonValue(JSON.parse(sent.body));
+  } catch {
+    result = { ok: true };
+  }
+  return { reachable: true, ok: true, status: sent.status, result };
 }
 
 /** Long enough for the daemon's own approval wait plus the tool timeout, never below 150s. */
