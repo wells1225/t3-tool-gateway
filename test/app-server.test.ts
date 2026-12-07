@@ -530,7 +530,30 @@ test('startGatewayAppServer refuses non-loopback hosts', async (t) => {
 test('CLI policy write updates live daemon and daemon bridge reports redacted=true when secrets are stripped', async (t) => {
   const handle = await boot(t);
   const stateDir = handle.engine.stateDir;
-  await registerFakeServer(handle);
+  const secretValue = ['ghp', '_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'].join('');
+  process.env['TTG_TEST_SECRET_SAMPLE'] = secretValue;
+  t.after(() => {
+    delete process.env['TTG_TEST_SECRET_SAMPLE'];
+  });
+
+  // Register fixture with an allowlisted env var so echo_env returns a secret-shaped string to exercise redaction.
+  const added = await call(handle, 'POST', '/api/v1/servers', {
+    auth: 'csrf',
+    body: {
+      id: FAKE_PACK,
+      title: 'Fake MCP',
+      description: 'Test stdio server',
+      category: 'external-mcp',
+      enabled: true,
+      transport: { kind: 'stdio', command: process.execPath, args: [FIXTURE], envAllowlist: ['TTG_TEST_SECRET_SAMPLE'] },
+      idleTtlMs: 30_000,
+      defaultRisk: 'write',
+      cachedTools: [],
+    },
+  });
+  assert.equal(added.status, 200, added.text);
+  const synced = await call(handle, 'POST', `/api/v1/servers/${FAKE_PACK}/sync`, { auth: 'csrf', body: {} });
+  assert.equal(synced.status, 200, synced.text);
 
   // CLI policy switch routes straight into the running daemon with no restart.
   let out = '';
@@ -552,11 +575,10 @@ test('CLI policy write updates live daemon and daemon bridge reports redacted=tr
   assert.equal(cliResult.approvalMode, 'auto-allow-guarded');
   assert.equal((await call(handle, 'GET', '/api/v1/policy')).json.approvalMode, 'auto-allow-guarded');
 
-  // Calling a fixture tool returning a secret through the real daemon bridge redacts it and sets redacted=true.
-  const secretValue = ['ghp', '_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'].join('');
+  // Calling echo_env through the real daemon bridge redacts the secret and sets redacted=true.
   const viaBridge = await dispatchViaDaemon(stateDir, {
     tool: 'tool_call',
-    args: { toolId: `${FAKE_PACK}.echo`, args: { text: `token=${secretValue}` } },
+    args: { toolId: `${FAKE_PACK}.echo_env`, args: { name: 'TTG_TEST_SECRET_SAMPLE' } },
     clientSessionId: 'bridge-e2e',
   });
   assert.equal(viaBridge.reachable, true);
