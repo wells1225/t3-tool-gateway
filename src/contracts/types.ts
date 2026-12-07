@@ -308,6 +308,7 @@ export interface PolicyEvalInput {
   readonly args: Readonly<Record<string, unknown>>;
   readonly projectPath?: string;
   readonly activeLeases: readonly PackLease[];
+  readonly gatewayPort?: number;
   readonly nowMs?: number;
 }
 

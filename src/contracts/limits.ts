@@ -40,6 +40,7 @@ export const DEFAULT_PRIVATE_APPS: readonly string[] = [
   'passwords',
   'credential manager',
   'enpass',
+  't3 tool gateway',
 ];
 
 export const HARD_GUARD_PATH_PATTERNS: readonly string[] = [
