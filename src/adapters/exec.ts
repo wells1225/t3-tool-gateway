@@ -203,8 +203,9 @@ export function summarizeStderr(stderr: string): string {
         .map((m) => (m[1] ?? '').replace(/_x000D__x000A_/g, '\n').replace(/&gt;/g, '>').replace(/&lt;/g, '<').replace(/&amp;/g, '&'))
         .join('')
     : stderr;
-  const cleaned = fromClixml
-    .split(/\r?\n/)
+  const lines = fromClixml.split(/\r?\n/);
+  const positionLine = lines.findIndex((l) => /^At line:\d+/.test(l.trim()));
+  const cleaned = (positionLine > 0 ? lines.slice(0, positionLine) : lines)
     .map((l) => l.trim())
     .filter(Boolean)
     .slice(0, 6)
