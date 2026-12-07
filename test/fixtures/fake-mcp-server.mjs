@@ -4,6 +4,9 @@
 import { createInterface } from 'node:readline';
 
 const framed = process.argv.includes('--content-length');
+// --hang-initialize never answers the handshake; --ignore-eof keeps running after stdin closes.
+const hangInitialize = process.argv.includes('--hang-initialize');
+const ignoreEof = process.argv.includes('--ignore-eof');
 let pingAnswered = false;
 
 function send(message) {
@@ -55,6 +58,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
   }
   switch (message.method) {
     case 'initialize':
+      if (hangInitialize) return;
       send({ jsonrpc: '2.0', method: 'notifications/message', params: { level: 'info', data: 'hello' } });
       send({ jsonrpc: '2.0', id: message.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'fake', version: '0.0.0' } } });
       return;
@@ -70,4 +74,7 @@ createInterface({ input: process.stdin }).on('line', (line) => {
     default:
       if (message.id !== undefined) send({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'not found' } });
   }
-}).on('close', () => process.exit(0));
+}).on('close', () => {
+  if (ignoreEof) setInterval(() => undefined, 1_000);
+  else process.exit(0);
+});

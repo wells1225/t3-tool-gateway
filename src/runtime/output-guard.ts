@@ -25,15 +25,16 @@ export interface GuardedOutput {
 
 const MAX_PREVIEW_CHARS = 2_000;
 
-function serialize(payload: unknown): string {
-  if (typeof payload === 'string') return payload;
+/** `exact` is false when the payload could not round-trip as JSON, so the text is all the redactor saw. */
+function serialize(payload: unknown): { text: string; exact: boolean } {
+  if (typeof payload === 'string') return { text: payload, exact: true };
   try {
     const json = JSON.stringify(payload);
-    if (json !== undefined) return json;
+    if (json !== undefined) return { text: json, exact: true };
   } catch {
     // Circular structures and BigInt fall through to String().
   }
-  return String(payload);
+  return { text: String(payload), exact: false };
 }
 
 function defaultWriteFile(path: string, data: string): void {
@@ -47,12 +48,13 @@ function safeFilePart(toolId: string): string {
 
 export function guardToolOutput(payload: unknown, opts: GuardOptions): GuardedOutput {
   const maxInlineChars = Math.max(1, Math.floor(opts.maxInlineChars ?? MAX_INLINE_OUTPUT_CHARS));
-  const original = serialize(payload);
+  const { text: original, exact } = serialize(payload);
   const text = opts.redact ? opts.redact(original) : original;
   const redacted = text !== original;
   const totalChars = text.length;
 
   if (totalChars <= maxInlineChars) {
+    if (!exact) return { inlinePayload: text, spilled: false, totalChars, redacted };
     if (!redacted) return { inlinePayload: payload, spilled: false, totalChars, redacted };
     // Never hand back the unredacted original: rebuild the payload from the redacted text.
     let inlinePayload: unknown = text;
