@@ -2,9 +2,10 @@
  * In-memory state machine for live approval requests and timed pack leases.
  *
  * A request is `pending` exactly once. It leaves that state through one of
- * four doors: approved, denied, expired (timeout) or denied by an emergency
- * stop or disposal. Every door other than an explicit approval is a refusal,
- * and no door can be used twice.
+ * four doors: approved, denied (by the user, or cancelled because its caller
+ * went away), expired (timeout) or denied by an emergency stop or disposal.
+ * Every door other than an explicit approval is a refusal, and no door can
+ * be used twice.
  */
 import { randomBytes } from 'node:crypto';
 import {
@@ -249,6 +250,26 @@ export class ApprovalGate {
     }
   }
 
+  /**
+   * Deny a pending request because nobody is waiting for its answer any more
+   * (the caller disconnected). Returns `true` only when this call moved the
+   * request out of `pending`. A request that is unknown, already resolved or
+   * past its deadline is left as it is (the last one expires) and returns
+   * `false`. Never throws and never approves.
+   */
+  cancelRequest(id: ApprovalRequestId, reason?: string): boolean {
+    const entry = this.#pending.get(id);
+    if (entry === undefined) return false;
+    const nowMs = this.#clock();
+    if (nowMs >= entry.expiresAtMs) {
+      this.#expire(id);
+      return false;
+    }
+    const record = this.#denied(entry.record, cleanReason(reason, 'Caller disconnected'), new Date(nowMs).toISOString());
+    this.#settle(entry, record);
+    return true;
+  }
+
   /** Grant a pack lease directly. Throws on invalid input: no lease is ever created by mistake. */
   grantPackLease(packId: PackId, maxRisk: RiskTier, durationMs: number, reason: string): PackLease {
     if (this.#disposed) throw new Error('Approval gate is shut down');
@@ -266,6 +287,21 @@ export class ApprovalGate {
     this.#leases.delete(id);
     this.#emit({ type: 'lease-revoked', lease, reason: 'Revoked' });
     return true;
+  }
+
+  /**
+   * Revoke every lease that is still active, for example when the approval
+   * mode is tightened. Leases that had already run out are dropped as
+   * `Expired` and not counted. Pending requests are not touched. Returns the
+   * number of leases revoked.
+   */
+  revokeAllLeases(reason?: string): number {
+    const why = cleanReason(reason, 'Leases revoked');
+    const active = this.listActiveLeases();
+    // State first, then listeners: no lease is left to honour while they run.
+    for (const lease of active) this.#leases.delete(lease.id);
+    for (const lease of active) this.#emit({ type: 'lease-revoked', lease, reason: why });
+    return active.length;
   }
 
   listPending(): readonly ApprovalRecord[] {

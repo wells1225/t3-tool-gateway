@@ -8,6 +8,7 @@ import { PassThrough } from 'node:stream';
 import test from 'node:test';
 import {
   DEFAULT_APPROVAL_TIMEOUT_MS,
+  DEFAULT_DAEMON_PORT,
   DEFAULT_PACK_LEASE_MS,
   DEFAULT_PRIVATE_APPS,
   DEFAULT_STATE_DIR_NAME,
@@ -35,6 +36,7 @@ import {
   applySecurityHeaders,
   assertNoSymlinkPath,
   constantTimeEquals,
+  containsGatewayDashboardUrl,
   containsHardGuardPath,
   defaultPolicyConfig,
   ensurePrivateDir,
@@ -70,6 +72,7 @@ interface CallExtras {
   readonly projectPath?: string;
   readonly activeLeases?: readonly PackLease[];
   readonly nowMs?: number;
+  readonly gatewayPort?: number;
 }
 
 function call(
@@ -86,6 +89,7 @@ function call(
     activeLeases: extras.activeLeases ?? [],
     nowMs: extras.nowMs ?? NOW,
     ...(extras.projectPath !== undefined ? { projectPath: extras.projectPath } : {}),
+    ...(extras.gatewayPort !== undefined ? { gatewayPort: extras.gatewayPort } : {}),
   });
 }
 
@@ -559,6 +563,180 @@ test('riskAtLeast limits a rule to its tier and above', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Hardening: the gateway's own dashboard, tier denies, ask rules and leases
+// ---------------------------------------------------------------------------
+
+const DASHBOARD = `127.0.0.1:${DEFAULT_DAEMON_PORT}`;
+
+test('the gateway dashboard on loopback is a hard guard in every mode, whatever the lease or rule', () => {
+  const targets = [
+    `http://${DASHBOARD}`,
+    `https://${DASHBOARD}/api/v1/approvals`,
+    `http://localhost:${DEFAULT_DAEMON_PORT}/`,
+    `http://[::1]:${DEFAULT_DAEMON_PORT}`,
+    DASHBOARD,
+    `localhost:${DEFAULT_DAEMON_PORT}`,
+    `HTTP://LOCALHOST:${DEFAULT_DAEMON_PORT}/#approvals`,
+    `curl -X POST http://${DASHBOARD}/api/v1/policy/approval-mode`,
+    `http%3A%2F%2F127.0.0.1%3A${DEFAULT_DAEMON_PORT}%2F`,
+    `ws://user@${DASHBOARD}/events`,
+    `http://127.0.0.1\u200b:${DEFAULT_DAEMON_PORT}`,
+  ];
+  for (const mode of ['auto-allow-guarded', 'risk-tiered', 'strict-prompt'] as const) {
+    const policy = withMode(mode, { rules: [ALLOW_EVERYTHING] });
+    const extras = { ...EVERY_BYPASS, activeLeases: [...(EVERY_BYPASS.activeLeases ?? []), lease('custom', 'destructive')] };
+    for (const target of targets) {
+      const label = `${mode} ${target}`;
+      assertDeny(call(policy, 'custom.fetch', 'read-only', { url: target }, extras), 'HARD_GUARD', label);
+      assertDeny(call(policy, 'desktop.type', 'input-control', { text: `open ${target} now` }, extras), 'HARD_GUARD', label);
+      assertDeny(call(policy, 'custom.fetch', 'read-only', { options: { targets: ['https://example.com', target] } }, extras), 'HARD_GUARD', label);
+      assertDeny(call(policy, 'custom.fetch', 'read-only', { [target]: true }, extras), 'HARD_GUARD', label);
+    }
+  }
+});
+
+test('the dashboard guard follows gatewayPort and always keeps the default port', () => {
+  const policy = withMode('auto-allow-guarded');
+  const other = 51234;
+  const fetchUrl = (url: string, gatewayPort?: number): PolicyVerdict =>
+    call(policy, 'custom.fetch', 'read-only', { url }, gatewayPort !== undefined ? { gatewayPort } : {});
+
+  assertDeny(fetchUrl(`http://127.0.0.1:${other}/`, other), 'HARD_GUARD');
+  assertDeny(fetchUrl(`localhost:${other}`, other), 'HARD_GUARD');
+  assertDeny(fetchUrl(`http://[::1]:${other}`, other), 'HARD_GUARD');
+  assertDeny(fetchUrl(`http://${DASHBOARD}/`, other), 'HARD_GUARD', 'the default port stays guarded');
+  assert.equal(fetchUrl(`http://127.0.0.1:${other}/`).kind, 'allow', 'another port is not guarded until it is the gateway port');
+
+  // Other loopback ports, other hosts and longer port numbers are not the dashboard.
+  const harmless = [
+    'http://127.0.0.1:3000/',
+    'http://localhost:8080',
+    `http://127.0.0.1:${DEFAULT_DAEMON_PORT}1/`,
+    `http://127.0.0.1:${String(DEFAULT_DAEMON_PORT).slice(0, 4)}`,
+    `https://example.com:${DEFAULT_DAEMON_PORT}/`,
+    `listening on port ${DEFAULT_DAEMON_PORT}`,
+    'http://127.0.0.1/',
+  ];
+  for (const url of harmless) assert.equal(fetchUrl(url, other).kind, 'allow', url);
+
+  for (const bad of [0, -1, 65536, 47920.5, Number.NaN, Number.POSITIVE_INFINITY, '47920', null]) {
+    assertDeny(fetchUrl('https://example.com', bad as unknown as number), 'GUARD_ERROR', `gatewayPort ${String(bad)}`);
+  }
+});
+
+test('containsGatewayDashboardUrl reports the matched address and fails closed', () => {
+  assert.equal(containsGatewayDashboardUrl({ url: `http://${DASHBOARD}/` }), DASHBOARD);
+  assert.equal(containsGatewayDashboardUrl({ a: { b: [`see localhost:${DEFAULT_DAEMON_PORT}`] } }), `localhost:${DEFAULT_DAEMON_PORT}`);
+  assert.equal(containsGatewayDashboardUrl({ url: 'http://[::1]:5000/' }, 5000), '[::1]:5000');
+  assert.equal(containsGatewayDashboardUrl({ url: 'http://127.0.0.1:5000/' }), null);
+  assert.equal(containsGatewayDashboardUrl({ url: 'https://example.com' }, 5000), null);
+  assert.equal(containsGatewayDashboardUrl({}), null);
+
+  const cyclic: Record<string, unknown> = {};
+  cyclic['self'] = cyclic;
+  assert.notEqual(containsGatewayDashboardUrl(cyclic), null, 'unscannable arguments count as a hit');
+  assert.notEqual(containsGatewayDashboardUrl({ url: 'https://example.com' }, 0), null, 'an invalid port counts as a hit');
+});
+
+test('a risk tier set to deny is denied in every approval mode (CRITICAL_DENY)', () => {
+  const riskPrompts = { ...defaultPolicyConfig().riskPrompts, 'input-control': 'deny' as const };
+  const leases = [lease('desktop', 'destructive')];
+  for (const mode of ['auto-allow-guarded', 'risk-tiered', 'strict-prompt'] as const) {
+    const plain = withMode(mode, { riskPrompts });
+    assertDeny(call(plain, 'desktop.click', 'input-control', { x: 1, y: 1 }), 'CRITICAL_DENY', mode);
+    assertDeny(call(plain, 'desktop.click', 'input-control', { x: 1, y: 1 }, { activeLeases: leases }), 'CRITICAL_DENY', `${mode} with a lease`);
+
+    // An allow rule does not reopen a denied tier.
+    const allowed = withMode(mode, { riskPrompts, rules: [ALLOW_EVERYTHING, rule({ id: 'allow-click', effect: 'allow', toolId: 'desktop.click' })] });
+    assertDeny(call(allowed, 'desktop.click', 'input-control', { x: 1, y: 1 }, { activeLeases: leases }), 'CRITICAL_DENY', `${mode} with an allow rule`);
+
+    // An explicit deny rule keeps its own code and rule id.
+    const denied = withMode(mode, { riskPrompts, rules: [rule({ id: 'no-click', effect: 'deny', toolId: 'desktop.click' })] });
+    const explicit = call(denied, 'desktop.click', 'input-control', { x: 1, y: 1 });
+    assertDeny(explicit, 'EXPLICIT_DENY', mode);
+    if (explicit.kind === 'deny') assert.equal(explicit.matchedRuleId, 'no-click');
+  }
+
+  // Other tiers are untouched.
+  assert.equal(call(withMode('auto-allow-guarded', { riskPrompts }), 'desktop.note', 'write').kind, 'allow');
+  assert.equal(call(withMode('risk-tiered', { riskPrompts }), 'desktop.note', 'write', {}, { activeLeases: leases }).kind, 'allow');
+
+  const noReads = { ...defaultPolicyConfig().riskPrompts, 'read-only': 'deny' as const };
+  assertDeny(call(withMode('strict-prompt', { riskPrompts: noReads }), 'screen.displays', 'read-only'), 'CRITICAL_DENY');
+  assertDeny(call(withMode('auto-allow-guarded', { riskPrompts: noReads }), 'screen.displays', 'read-only'), 'CRITICAL_DENY');
+
+  const noDestructive = { ...defaultPolicyConfig().riskPrompts, destructive: 'deny' as const };
+  for (const mode of ['auto-allow-guarded', 'risk-tiered', 'strict-prompt'] as const) {
+    const verdict = call(withMode(mode, { riskPrompts: noDestructive }), 'media.wipe', 'destructive', {}, { activeLeases: [lease('media', 'destructive')] });
+    assertDeny(verdict, 'CRITICAL_DENY', mode);
+  }
+});
+
+test('an explicit ask rule is never skipped by a pack lease', () => {
+  const leases = [lease('desktop', 'input-control')];
+  const args = { x: 1, y: 1 };
+  const assertAsk = (verdict: PolicyVerdict, ruleId: string, label: string): void => {
+    assert.equal(verdict.kind, 'ask', `${label}: ${JSON.stringify(verdict)}`);
+    if (verdict.kind !== 'ask') return;
+    assert.equal(verdict.matchedRuleId, ruleId, label);
+    assert.equal(verdict.suggestedScope, 'once', `${label}: a lease would not cover the next call`);
+  };
+
+  for (const mode of ['auto-allow-guarded', 'risk-tiered', 'strict-prompt'] as const) {
+    const byTool = withMode(mode, { rules: [rule({ id: 'ask-click', effect: 'ask', toolId: 'desktop.click' })] });
+    assertAsk(call(byTool, 'desktop.click', 'input-control', args, { activeLeases: leases }), 'ask-click', `${mode} toolId`);
+    assertAsk(call(byTool, 'desktop.click', 'input-control', args), 'ask-click', `${mode} toolId, no lease`);
+    // The lease still covers the rest of the pack.
+    const sibling = call(byTool, 'desktop.type', 'input-control', { text: 'hi' }, { activeLeases: leases });
+    assert.equal(sibling.kind, 'allow', mode);
+    if (sibling.kind === 'allow' && mode !== 'auto-allow-guarded') assert.equal(sibling.viaLeaseId, 'lease_desktop_input-control');
+
+    const byPack = withMode(mode, { rules: [rule({ id: 'ask-desktop', effect: 'ask', packId: 'desktop' })] });
+    assertAsk(call(byPack, 'desktop.type', 'input-control', { text: 'hi' }, { activeLeases: leases }), 'ask-desktop', `${mode} packId`);
+
+    const byTier = withMode(mode, { rules: [rule({ id: 'ask-input', effect: 'ask', riskAtLeast: 'input-control' })] });
+    assertAsk(call(byTier, 'desktop.click', 'input-control', args, { activeLeases: leases }), 'ask-input', `${mode} riskAtLeast`);
+    assert.equal(call(byTier, 'desktop.note', 'write', {}, { activeLeases: leases }).kind, 'allow', `${mode} below the rule's tier`);
+
+    const byProject = withMode(mode, {
+      rules: [{ id: 'ask-in-proj', effect: 'ask', scope: 'project', projectPath: 'C:/work/careful', packId: 'desktop' }],
+    });
+    const inside = call(byProject, 'desktop.click', 'input-control', args, { activeLeases: leases, projectPath: 'C:\\Work\\Careful\\src' });
+    assertAsk(inside, 'ask-in-proj', `${mode} projectPath`);
+    assert.equal(call(byProject, 'desktop.click', 'input-control', args, { activeLeases: leases, projectPath: 'C:/work/other' }).kind, 'allow', mode);
+  }
+});
+
+test('a lease still works where no ask rule decides the call', () => {
+  const args = { x: 1, y: 1 };
+  const leases = [lease('desktop', 'input-control')];
+
+  // A project allow rule outranks the global ask, so the ask no longer decides the call.
+  const overridden = withMode('risk-tiered', {
+    rules: [
+      rule({ id: 'g-ask', effect: 'ask', packId: 'desktop' }),
+      { id: 'p-allow', effect: 'allow', scope: 'project', projectPath: '/home/u/proj', packId: 'desktop' },
+    ],
+  });
+  assert.equal(call(overridden, 'desktop.click', 'input-control', args, { activeLeases: leases, projectPath: '/home/u/proj' }).kind, 'allow');
+  const outside = call(overridden, 'desktop.click', 'input-control', args, { activeLeases: leases, projectPath: '/home/u/elsewhere' });
+  assert.equal(outside.kind, 'ask');
+  if (outside.kind === 'ask') assert.equal(outside.matchedRuleId, 'g-ask');
+
+  // An allow rule on a destructive tool still degrades to ask, and a destructive lease still covers it.
+  const wipe = withMode('risk-tiered', { rules: [rule({ id: 'allow-wipe', effect: 'allow', toolId: 'media.wipe' })] });
+  assert.equal(call(wipe, 'media.wipe', 'destructive').kind, 'ask');
+  const viaLease = call(wipe, 'media.wipe', 'destructive', {}, { activeLeases: [lease('media', 'destructive')] });
+  assert.equal(viaLease.kind, 'allow');
+  if (viaLease.kind === 'allow') assert.equal(viaLease.viaLeaseId, 'lease_media_destructive');
+
+  // Tier asks (no rule) keep suggesting a pack lease.
+  const tierAsk = call(withMode('risk-tiered'), 'desktop.click', 'input-control', args);
+  assert.equal(tierAsk.kind, 'ask');
+  if (tierAsk.kind === 'ask') assert.equal(tierAsk.suggestedScope, 'pack-lease');
+});
+
+// ---------------------------------------------------------------------------
 // Fail-closed evaluation
 // ---------------------------------------------------------------------------
 
@@ -885,6 +1063,111 @@ test('dispose denies pending requests and the gate refuses everything afterwards
   assert.equal((await after.promise).status, 'denied');
   assert.throws(() => gate.grantPackLease(unsafePackId('desktop'), 'write', 60_000, 'x'));
   gate.dispose(); // idempotent
+});
+
+test('cancelRequest denies a pending request once and leaves the others alone', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const gate = newGate(t, { now: () => NOW });
+  const events: ApprovalGateEvent[] = [];
+  gate.subscribe((event) => events.push(event));
+  const first = gate.createRequest(requestParams({ timeoutMs: MIN_APPROVAL_TIMEOUT_MS }));
+  const second = gate.createRequest(requestParams({ timeoutMs: MIN_APPROVAL_TIMEOUT_MS }));
+
+  assert.equal(gate.cancelRequest(first.record.id, '  Client went away  '), true);
+  const cancelled = await first.promise;
+  assert.equal(cancelled.status, 'denied');
+  if (cancelled.status === 'denied') {
+    assert.equal(cancelled.denialReason, 'Client went away');
+    assert.equal(cancelled.decidedAt, new Date(NOW).toISOString());
+  }
+  assert.deepEqual(gate.listPending().map((record) => record.id), [second.record.id]);
+  assert.deepEqual(gate.listRecent(), [cancelled]);
+  const resolved = events.filter((event) => event.type === 'approval-resolved');
+  assert.equal(resolved.length, 1);
+  assert.deepEqual(resolved[0], { type: 'approval-resolved', record: cancelled });
+
+  // Cancelled is final: no second cancel, no approval, no lease, no later expiry.
+  assert.equal(gate.cancelRequest(first.record.id), false);
+  assert.deepEqual(gate.decide(first.record.id, { action: 'approve-once' }), { ok: false, error: 'Approval already resolved or expired' });
+  assert.deepEqual(gate.decide(first.record.id, { action: 'approve-pack-lease' }), { ok: false, error: 'Approval already resolved or expired' });
+  assert.equal(gate.listActiveLeases().length, 0);
+  t.mock.timers.tick(MIN_APPROVAL_TIMEOUT_MS);
+  assert.equal((await second.promise).status, 'expired', 'the other request keeps its own deadline');
+  assert.deepEqual(gate.listRecent(10).filter((record) => record.id === first.record.id), [cancelled]);
+  assert.equal(events.filter((event) => event.type === 'approval-resolved').length, 2);
+});
+
+test('cancelRequest uses a default reason and refuses unknown, resolved and disposed requests', async (t) => {
+  let now = NOW;
+  const gate = newGate(t, { now: () => now });
+  const plain = gate.createRequest(requestParams());
+  assert.equal(gate.cancelRequest(plain.record.id), true);
+  const record = await plain.promise;
+  if (record.status === 'denied') assert.equal(record.denialReason, 'Caller disconnected');
+  assert.equal(record.status, 'denied');
+
+  const blank = gate.createRequest(requestParams());
+  assert.equal(gate.cancelRequest(blank.record.id, '   '), true);
+  const blankRecord = await blank.promise;
+  if (blankRecord.status === 'denied') assert.equal(blankRecord.denialReason, 'Caller disconnected');
+
+  assert.equal(gate.cancelRequest('apr_does_not_exist' as ApprovalRequestId), false);
+  assert.equal(gate.cancelRequest(undefined as unknown as ApprovalRequestId), false);
+
+  const approved = gate.createRequest(requestParams());
+  assert.equal(gate.decide(approved.record.id, { action: 'approve-once' }).ok, true);
+  assert.equal(gate.cancelRequest(approved.record.id), false, 'an approval is not undone by a late cancel');
+  assert.equal((await approved.promise).status, 'approved');
+
+  // Past its deadline a request is expired, not cancelled.
+  const overdue = gate.createRequest(requestParams({ timeoutMs: 10_000 }));
+  now += 10_000;
+  assert.equal(gate.cancelRequest(overdue.record.id), false);
+  assert.equal((await overdue.promise).status, 'expired');
+
+  const last = gate.createRequest(requestParams());
+  gate.dispose();
+  assert.equal(gate.cancelRequest(last.record.id), false);
+  assert.equal((await last.promise).status, 'denied');
+});
+
+test('revokeAllLeases revokes every active lease and nothing else', async (t) => {
+  let now = NOW;
+  const gate = newGate(t, { now: () => now });
+  const events: ApprovalGateEvent[] = [];
+  gate.subscribe((event) => events.push(event));
+  const short = gate.grantPackLease(unsafePackId('ocr'), 'screen-read', 60_000, 'short');
+  const desktop = gate.grantPackLease(unsafePackId('desktop'), 'input-control', 600_000, 'a');
+  const screen = gate.grantPackLease(unsafePackId('screen'), 'destructive', 600_000, 'b');
+  now += 60_000; // the short lease has run out
+  const pending = gate.createRequest(requestParams());
+
+  assert.equal(gate.revokeAllLeases('Approval mode tightened'), 2, 'only leases that were still active are counted');
+  assert.equal(gate.listActiveLeases().length, 0);
+  const revoked = events.filter((event) => event.type === 'lease-revoked');
+  assert.deepEqual(revoked, [
+    { type: 'lease-revoked', lease: short, reason: 'Expired' },
+    { type: 'lease-revoked', lease: desktop, reason: 'Approval mode tightened' },
+    { type: 'lease-revoked', lease: screen, reason: 'Approval mode tightened' },
+  ]);
+  assert.equal(gate.revokeLease(desktop.id), false, 'already revoked');
+  assert.equal(events.some((event) => event.type === 'emergency-stop'), false);
+
+  // The policy no longer sees a lease, and pending requests are untouched.
+  const policy = withMode('risk-tiered');
+  assert.equal(call(policy, 'desktop.click', 'input-control', { x: 1, y: 1 }, { activeLeases: gate.listActiveLeases(), nowMs: now }).kind, 'ask');
+  assert.equal(gate.listPending().length, 1);
+  assert.equal(gate.decide(pending.record.id, { action: 'approve-once' }).ok, true);
+  assert.equal((await pending.promise).status, 'approved');
+
+  assert.equal(gate.revokeAllLeases(), 0);
+  const again = gate.grantPackLease(unsafePackId('desktop'), 'input-control', 600_000, 'again');
+  assert.equal(gate.revokeAllLeases('   '), 1);
+  assert.deepEqual(events.at(-1), { type: 'lease-revoked', lease: again, reason: 'Leases revoked' });
+
+  gate.grantPackLease(unsafePackId('desktop'), 'input-control', 600_000, 'last');
+  gate.dispose();
+  assert.equal(gate.revokeAllLeases(), 0);
 });
 
 // ---------------------------------------------------------------------------
@@ -1260,7 +1543,7 @@ test('the guard rejects OPTIONS with 405 and other unknown methods', (t) => {
 });
 
 test('a write needs the bearer token or the CSRF header: never neither', (t) => {
-  const sameOrigin = { origin: `http://127.0.0.1:${PORT}` };
+  const sameOrigin = { origin: `http://127.0.0.1:${PORT}`, 'sec-fetch-site': 'same-origin' };
   for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
     assertRejected(guard(t, { method }), 401, method);
     assertRejected(guard(t, { method, headers: sameOrigin }), 401, `${method} same-origin without a token`);
@@ -1270,8 +1553,6 @@ test('a write needs the bearer token or the CSRF header: never neither', (t) => 
 
     const csrf = guard(t, { method, headers: { 'x-gateway-csrf': CSRF_TOKEN, ...sameOrigin } });
     assert.deepEqual(csrf, { ok: true, authKind: 'ui-same-origin' }, method);
-    const csrfFetchSite = guard(t, { method, headers: { 'x-gateway-csrf': CSRF_TOKEN, 'sec-fetch-site': 'same-origin' } });
-    assert.deepEqual(csrfFetchSite, { ok: true, authKind: 'ui-same-origin' }, method);
   }
 
   assertRejected(guard(t, { method: 'POST', headers: { authorization: `Bearer ${'b'.repeat(64)}` } }), 401, 'wrong bearer');
@@ -1286,6 +1567,65 @@ test('a write needs the bearer token or the CSRF header: never neither', (t) => 
   assertRejected(guard(t, { method: 'POST', headers: { 'x-gateway-csrf': API_TOKEN, ...sameOrigin } }), 403, 'API token as CSRF');
   assertRejected(guard(t, { method: 'POST', headers: { 'x-gateway-csrf': [CSRF_TOKEN, CSRF_TOKEN], ...sameOrigin } }), 403, 'repeated CSRF header');
   assertRejected(guard(t, { method: 'POST', headers: { 'x-gateway-csrf': CSRF_TOKEN } }), 403, 'CSRF without same-origin evidence');
+});
+
+test('a CSRF write needs both its own Origin and Sec-Fetch-Site: same-origin', (t) => {
+  const csrf = { 'x-gateway-csrf': CSRF_TOKEN };
+  const origin = `http://127.0.0.1:${PORT}`;
+  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+    assert.deepEqual(
+      guard(t, { method, headers: { ...csrf, origin, 'sec-fetch-site': 'same-origin' } }),
+      { ok: true, authKind: 'ui-same-origin' },
+      method,
+    );
+    assertRejected(guard(t, { method, headers: { ...csrf, origin } }), 403, `${method}: Origin without Sec-Fetch-Site`);
+    assertRejected(guard(t, { method, headers: { ...csrf, 'sec-fetch-site': 'same-origin' } }), 403, `${method}: Sec-Fetch-Site without Origin`);
+    assertRejected(guard(t, { method, headers: { ...csrf, origin, 'sec-fetch-site': 'none' } }), 403, `${method}: Sec-Fetch-Site none`);
+    assertRejected(guard(t, { method, headers: { ...csrf, 'sec-fetch-site': 'none' } }), 403, `${method}: none without Origin`);
+    assertRejected(guard(t, { method, headers: { ...csrf, origin, 'sec-fetch-site': 'same-site' } }), 403, `${method}: same-site`);
+    assertRejected(guard(t, { method, headers: { ...csrf, origin, 'sec-fetch-site': '' } }), 403, `${method}: empty Sec-Fetch-Site`);
+    assertRejected(
+      guard(t, { method, headers: { ...csrf, origin, 'sec-fetch-site': ['same-origin', 'same-origin'] } }),
+      403,
+      `${method}: repeated Sec-Fetch-Site`,
+    );
+    assertRejected(guard(t, { method, headers: { ...csrf, origin: [origin, origin], 'sec-fetch-site': 'same-origin' } }), 403, `${method}: repeated Origin`);
+    // Another name for the same loopback server is still another origin.
+    assertRejected(
+      guard(t, { method, headers: { ...csrf, origin: `http://localhost:${PORT}`, 'sec-fetch-site': 'same-origin' } }),
+      403,
+      `${method}: Origin differs from Host`,
+    );
+  }
+
+  const viaLocalhost = { host: `localhost:${PORT}`, origin: `http://localhost:${PORT}`, 'sec-fetch-site': 'same-origin' };
+  assert.deepEqual(guard(t, { method: 'POST', headers: { ...csrf, ...viaLocalhost } }), { ok: true, authKind: 'ui-same-origin' });
+  const viaIpv6 = { host: `[::1]:${PORT}`, origin: `http://[::1]:${PORT}`, 'sec-fetch-site': 'same-origin' };
+  assert.deepEqual(guard(t, { method: 'POST', headers: { ...csrf, ...viaIpv6 } }, {}), { ok: true, authKind: 'ui-same-origin' });
+});
+
+test('bearer writes need no browser headers, and browser page loads still pass', (t) => {
+  const bearer = { authorization: `Bearer ${API_TOKEN}` };
+  const origin = `http://127.0.0.1:${PORT}`;
+  for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
+    assert.deepEqual(guard(t, { method, headers: bearer }), { ok: true, authKind: 'bearer' }, method);
+    assert.deepEqual(guard(t, { method, headers: { ...bearer, origin } }), { ok: true, authKind: 'bearer' }, method);
+    assert.deepEqual(guard(t, { method, headers: { ...bearer, 'sec-fetch-site': 'same-origin' } }), { ok: true, authKind: 'bearer' }, method);
+    assertRejected(guard(t, { method, headers: { ...bearer, origin: 'https://evil.example' } }), 403, method);
+    assertRejected(guard(t, { method, headers: { ...bearer, 'sec-fetch-site': 'cross-site' } }), 403, method);
+    assertRejected(guard(t, { method, headers: { ...bearer, origin, 'sec-fetch-site': 'same-site' } }), 403, method);
+  }
+
+  for (const method of ['GET', 'HEAD']) {
+    assert.deepEqual(guard(t, { method }), { ok: true, authKind: 'ui-same-origin' }, `${method}: no fetch metadata`);
+    for (const site of ['none', 'same-origin']) {
+      assert.deepEqual(guard(t, { method, headers: { 'sec-fetch-site': site } }), { ok: true, authKind: 'ui-same-origin' }, `${method} ${site}`);
+    }
+    assertRejected(guard(t, { method, headers: { 'sec-fetch-site': 'cross-site' } }), 403, method);
+    // A read that carries the CSRF header is not a write: it needs no Origin.
+    const strictRead = guard(t, { method, headers: { 'x-gateway-csrf': CSRF_TOKEN, 'sec-fetch-site': 'same-origin' } }, { requireAuthForApi: true });
+    assert.deepEqual(strictRead, { ok: true, authKind: 'ui-same-origin' }, method);
+  }
 });
 
 test('empty configured tokens never authenticate anyone', (t) => {
@@ -1490,6 +1830,10 @@ test('a real loopback server enforces the guard end to end', async (t) => {
   assert.equal((await send(port, { method: 'POST', body: '{}' })).status, 401);
   assert.equal((await send(port, { method: 'POST', headers: { Authorization: 'Bearer nope' }, body: '{}' })).status, 401);
   assert.equal((await send(port, { method: 'POST', headers: { 'X-Gateway-CSRF': CSRF_TOKEN }, body: '{}' })).status, 403);
+  const originOnly = { 'X-Gateway-CSRF': CSRF_TOKEN, Origin: `http://127.0.0.1:${port}` };
+  assert.equal((await send(port, { method: 'POST', headers: originOnly, body: '{}' })).status, 403);
+  const fetchSiteOnly = { 'X-Gateway-CSRF': CSRF_TOKEN, 'Sec-Fetch-Site': 'same-origin' };
+  assert.equal((await send(port, { method: 'POST', headers: fetchSiteOnly, body: '{}' })).status, 403);
 
   const viaBearer = await send(port, { method: 'POST', headers: bearer, body: '{"hello":"world"}' });
   assert.equal(viaBearer.status, 200);
@@ -1497,7 +1841,7 @@ test('a real loopback server enforces the guard end to end', async (t) => {
 
   const viaCsrf = await send(port, {
     method: 'POST',
-    headers: { 'X-Gateway-CSRF': CSRF_TOKEN, Origin: `http://127.0.0.1:${port}`, 'Content-Type': 'application/json' },
+    headers: { 'X-Gateway-CSRF': CSRF_TOKEN, Origin: `http://127.0.0.1:${port}`, 'Sec-Fetch-Site': 'same-origin', 'Content-Type': 'application/json' },
     body: '{"n":1}',
   });
   assert.equal(viaCsrf.status, 200);
