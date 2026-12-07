@@ -40,7 +40,8 @@ const RISK_RULES: readonly RiskRule[] = [
     risk: 'destructive',
     nameWords: ['delete', 'remove', 'drop', 'destroy', 'kill', 'rm', 'exec', 'execute', 'shell', 'eval', 'evaluate', 'terminate'],
     namePhrases: ['run_command'],
-    descriptionWords: ['delete', 'remove', 'drop', 'destroy', 'kill', 'rm', 'exec', 'execute', 'shell', 'eval', 'terminate'],
+    // No `drop` here: "drag and drop" is input, not destruction.
+    descriptionWords: ['delete', 'remove', 'destroy', 'kill', 'rm', 'exec', 'execute', 'shell', 'eval', 'terminate'],
   },
   {
     risk: 'input-control',

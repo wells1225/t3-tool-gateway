@@ -212,8 +212,12 @@ export class StdioMcpConnection implements McpConnection {
     if (!this.#hasExited) {
       child.stdin?.end();
       if (!(await waitFor(this.#exited, CLOSE_GRACE_MS))) {
-        child.kill('SIGTERM');
-        if (!(await waitFor(this.#exited, CLOSE_GRACE_MS))) child.kill('SIGKILL');
+        if (process.platform === 'win32') {
+          await killTree(child);
+        } else {
+          child.kill('SIGTERM');
+          if (!(await waitFor(this.#exited, CLOSE_GRACE_MS))) child.kill('SIGKILL');
+        }
       }
     }
     await this.#exited;
@@ -252,7 +256,7 @@ export class StdioMcpConnection implements McpConnection {
         messages = decoder.push(chunk);
       } catch (error) {
         this.#markDead(error instanceof Error ? error.message : 'Invalid MCP frame');
-        child.kill('SIGKILL');
+        void killTree(child);
         return;
       }
       for (const message of messages) if (isRecord(message)) this.#onMessage(message);
@@ -316,6 +320,25 @@ export class StdioMcpConnection implements McpConnection {
       this.#pending.delete(id);
     }
   }
+}
+
+/**
+ * Force-kills a child and its descendants. On Windows `child.kill()` ends only the direct child,
+ * which leaves the real server running when it was launched through `cmd.exe /c`.
+ */
+function killTree(child: ChildProcess): Promise<void> {
+  if (process.platform !== 'win32' || child.pid === undefined) {
+    child.kill('SIGKILL');
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+    killer.once('error', () => {
+      child.kill();
+      resolve();
+    });
+    killer.once('exit', () => resolve());
+  });
 }
 
 function waitFor(promise: Promise<void>, ms: number): Promise<boolean> {
@@ -428,6 +451,12 @@ export class HttpMcpConnection implements McpConnection {
         signal: controller.signal,
         ...(body === undefined ? {} : { body }),
       });
+      if (response.status === 404 && this.#sessionId !== undefined) {
+        // The server dropped our session and did not process the request; reconnecting is safe.
+        await response.body?.cancel();
+        this.#closed = true;
+        throw new McpConnectionClosedError('MCP HTTP session expired', true);
+      }
       if (!response.ok && response.status !== 202) {
         await response.body?.cancel();
         throw new Error(`MCP HTTP request failed with status ${response.status}`);

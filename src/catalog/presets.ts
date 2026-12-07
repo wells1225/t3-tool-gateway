@@ -32,18 +32,19 @@ interface PresetContext {
   readonly platform: Platform;
   readonly nodeBin: string;
   readonly exists: (path: string) => boolean;
-  readonly which: (name: string) => string | null;
+  /** Finds a launcher on PATH. `viaShell` also accepts .cmd/.bat shims, which spawn cannot run directly. */
+  readonly which: (name: string, viaShell?: boolean) => string | null;
 }
 
 function hostPlatform(): Platform {
   return process.platform === 'win32' || process.platform === 'darwin' ? process.platform : 'linux';
 }
 
-function makeWhich(platform: Platform, pathEnv: string, exists: (p: string) => boolean): (name: string) => string | null {
+function makeWhich(platform: Platform, pathEnv: string, exists: (p: string) => boolean): PresetContext['which'] {
   const sep = platform === 'win32' ? ';' : platform === hostPlatform() ? hostDelimiter : ':';
-  const exts = platform === 'win32' ? ['.exe', '.cmd', '.bat', ''] : [''];
   const dirs = pathEnv.split(sep).filter((d) => d.trim() !== '');
-  return (name) => {
+  return (name, viaShell = false) => {
+    const exts = platform !== 'win32' ? [''] : viaShell ? ['.exe', '.cmd', '.bat'] : ['.exe', '.com'];
     for (const dir of dirs) {
       for (const ext of exts) {
         const candidate = join(dir, `${name}${ext}`);
@@ -72,8 +73,8 @@ function base(
   return { id: unsafePackId(id), title, description, category, enabled: true, transport, idleTtlMs: DEFAULT_MCP_IDLE_TTL_MS, defaultRisk };
 }
 
-function detectBinary(ctx: PresetContext, name: string): { detected: boolean; detectedReason: string } {
-  const found = ctx.which(name);
+function detectBinary(ctx: PresetContext, name: string, viaShell = false): { detected: boolean; detectedReason: string } {
+  const found = ctx.which(name, viaShell);
   return found
     ? { detected: true, detectedReason: `Found ${name} at ${found}` }
     : { detected: false, detectedReason: `${name} was not found on PATH` };
@@ -85,7 +86,7 @@ function npxPreset(
   platforms: readonly Platform[],
   installHint: string,
 ): ExternalPresetInfo {
-  return { preset, ...detectBinary(ctx, 'npx'), recommendedForPlatform: platforms.includes(ctx.platform), installHint };
+  return { preset, ...detectBinary(ctx, 'npx', true), recommendedForPlatform: platforms.includes(ctx.platform), installHint };
 }
 
 type PresetBuilder = (ctx: PresetContext) => ExternalPresetInfo;
@@ -95,7 +96,8 @@ const PRESET_BUILDERS: readonly PresetBuilder[] = [
     const cli = join(ctx.home, '.t3', 'projects', 'repo-warden', 'src', 'cli.ts');
     const detected = ctx.exists(cli);
     return {
-      preset: base('repo-warden', 'Repo Warden', 'Code review, PR walkthroughs, pre-merge checks, and security scans.', 'external-mcp', 'read-only', {
+      // `write`, not `read-only`: unmatched names such as warden_draft_fix or warden_init_repo change the repo.
+      preset: base('repo-warden', 'Repo Warden', 'Code review, PR walkthroughs, pre-merge checks, and security scans.', 'external-mcp', 'write', {
         kind: 'stdio',
         command: ctx.nodeBin,
         args: [cli, 'mcp'],

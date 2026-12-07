@@ -28,6 +28,9 @@ interface ManagedServer {
   readonly idleTtlMs: number;
   /** Settles once the handshake is done; shared so concurrent cold calls spawn once. */
   readonly ready: Promise<McpConnection>;
+  /** The transport from the moment it exists, so a stop can close it mid-handshake. */
+  readonly raw: McpConnection;
+  /** Set once the handshake succeeds. */
   connection: McpConnection | null;
   lastUsedAt: number;
   inFlight: number;
@@ -89,7 +92,7 @@ export class LazyMcpSupervisor {
       let server: ManagedServer;
       let connection: McpConnection;
       try {
-        server = await this.#ensureServer(config);
+        server = await this.#ensureServer(config, timeout);
         connection = await server.ready;
       } catch (error) {
         return { ok: false, error: `Failed to start MCP server ${config.id}: ${errorMessage(error)}` };
@@ -138,7 +141,7 @@ export class LazyMcpSupervisor {
     return results.filter(Boolean).length;
   }
 
-  async #ensureServer(config: ExternalMcpServerConfig): Promise<ManagedServer> {
+  async #ensureServer(config: ExternalMcpServerConfig, timeoutMs: number): Promise<ManagedServer> {
     const fingerprint = JSON.stringify(config.transport);
     const existing = this.#servers.get(config.id);
     if (existing) {
@@ -153,7 +156,8 @@ export class LazyMcpSupervisor {
     const server: ManagedServer = {
       fingerprint,
       idleTtlMs: config.idleTtlMs,
-      ready: connection.initialize(clampTimeout(undefined)).then(() => {
+      raw: connection,
+      ready: connection.initialize(timeoutMs).then(() => {
         server.connection = connection;
         this.#onEvent({ kind: 'started', id: config.id, pid: connection.pid });
         return connection;
@@ -174,10 +178,10 @@ export class LazyMcpSupervisor {
   async #drop(id: PackId, server: ManagedServer, reason: 'idle' | 'explicit' | 'config-changed' | 'died'): Promise<void> {
     if (this.#servers.get(id) === server) this.#servers.delete(id);
     this.#clearIdle(server);
-    const connection = await server.ready.catch(() => null);
-    if (!connection) return;
-    await connection.close().catch(() => undefined);
-    this.#onEvent({ kind: 'stopped', id, reason });
+    const wasStarted = server.connection !== null;
+    // Close the raw transport rather than awaiting `ready`, so a stuck handshake cannot stall Emergency Stop.
+    await server.raw.close().catch(() => undefined);
+    if (wasStarted) this.#onEvent({ kind: 'stopped', id, reason });
   }
 
   #clearIdle(server: ManagedServer): void {

@@ -163,6 +163,7 @@ test('remote tool risk inference is conservative and token-bounded', () => {
   // A description can escalate but never lower risk.
   assert.equal(inferRemoteToolRisk('get_page', 'Fetches a page and may delete the cache', 'read-only'), 'destructive');
   assert.equal(inferRemoteToolRisk('nuke', 'Only reads and lists things', 'destructive'), 'destructive');
+  assert.equal(inferRemoteToolRisk('browser_drag', 'Perform drag and drop between two elements', 'input-control'), 'input-control');
   // Explicit overrides win.
   assert.equal(inferRemoteToolRisk('delete_file', '', 'read-only', { delete_file: 'write' }), 'write');
 });
@@ -271,6 +272,7 @@ test('external presets cover the curated servers and detect local installs', (t)
   );
   const byId = new Map(presets.map((p) => [p.preset.id as string, p]));
   assert.equal(byId.get('repo-warden')?.detected, true);
+  assert.equal(byId.get('repo-warden')?.preset.defaultRisk, 'write');
   assert.deepEqual(byId.get('repo-warden')?.preset.transport, {
     kind: 'stdio',
     command: '/usr/bin/node',
@@ -287,6 +289,11 @@ test('external presets cover the curated servers and detect local installs', (t)
   assert.deepEqual(playwright, { kind: 'stdio', command: 'cmd.exe', args: ['/d', '/s', '/c', 'npx', '-y', '@playwright/mcp@latest'] });
   assert.equal(win.find((p) => p.preset.id === 't3-agent-hub')?.recommendedForPlatform, false);
   assert.equal(win.find((p) => p.preset.id === 'terminator')?.recommendedForPlatform, true);
+  // A .cmd shim counts for npx (run through cmd.exe) but not for directly spawned binaries.
+  const shims = new Set([join('C:\\tools', 'npx.cmd'), join('C:\\tools', 'cap.cmd')]);
+  const winShims = listExternalPresets({ homeDir: home, platform: 'win32', pathEnv: 'C:\\tools', fileExists: (p) => shims.has(p) });
+  assert.equal(winShims.find((p) => p.preset.id === 'playwright')?.detected, true);
+  assert.equal(winShims.find((p) => p.preset.id === 'cap')?.detected, false);
 
   // Every preset is a valid registry entry once tools are attached.
   const registry = new ToolCatalogRegistry();
@@ -331,6 +338,11 @@ test('output guard keeps small payloads inline and spills large ones to a redact
   assert.equal(preview.artifactPath, path);
   assert.equal(preview.totalChars, spilled.totalChars);
   assert.equal(readdirSync(dir).length, 1);
+
+  // A payload that cannot be JSON-serialized is returned as the (redacted) text the redactor saw.
+  const circular: Record<string, unknown> = { secret: 'sk-SECRET' };
+  circular['self'] = circular;
+  assert.equal(guardToolOutput(circular, { artifactsDir: dir, toolId: 'x.y' }).inlinePayload, '[object Object]');
 
   const text = guardToolOutput('a'.repeat(50), { artifactsDir: dir, toolId: 'x.y', maxInlineChars: 10 });
   assert.match(text.artifactPath ?? '', /\.txt$/);
@@ -516,4 +528,37 @@ test('lazy supervisor syncs, spawns on demand, reuses, scrubs env, reaps idle, a
   assert.ok(!isProcessAlive(revivedPid));
   assert.equal(supervisor.getServerState(allowed), 'lazy-sleeping');
   assert.ok(events.includes('stopped:quick') && events.includes('started:fake'));
+});
+
+test('a stuck handshake honors the call timeout and never stalls stopAll', async (t) => {
+  const supervisor = new LazyMcpSupervisor();
+  t.after(() => supervisor.stopAll());
+  const hung = fakeServer('hung', {}, ['--hang-initialize']);
+
+  const timedOut = await supervisor.callRemoteTool(hung, 'whoami', {}, 300);
+  assert.equal(timedOut.ok, false);
+  assert.match(timedOut.error ?? '', /timed out after 300ms/);
+
+  const pending = supervisor.callRemoteTool(hung, 'whoami', {}, 60_000);
+  await waitUntil(() => supervisor.getServerState(hung) === 'lazy-running', 5_000);
+  const started = Date.now();
+  assert.equal(await supervisor.stopAll(), 1);
+  assert.ok(Date.now() - started < 5_000, 'stopAll returned without waiting for the handshake timeout');
+  const result = await pending;
+  assert.equal(result.ok, false);
+  assert.equal(supervisor.getServerState(hung), 'lazy-sleeping');
+});
+
+test('stopping a server launched through cmd.exe kills the whole process tree', { skip: process.platform !== 'win32' }, async (t) => {
+  const supervisor = new LazyMcpSupervisor();
+  t.after(() => supervisor.stopAll());
+  const viaShell = fakeServer('shell-wrapped', {
+    transport: { kind: 'stdio', command: 'cmd.exe', args: ['/d', '/s', '/c', process.execPath, FIXTURE, '--ignore-eof'] },
+  });
+  const call = await supervisor.callRemoteTool(viaShell, 'whoami', {}, 10_000);
+  assert.equal(call.ok, true);
+  const serverPid = parseTextContent(call.content)['pid'] as number;
+  assert.notEqual(serverPid, supervisor.getServerPid(viaShell.id), 'the server is a grandchild of cmd.exe');
+  assert.equal(await supervisor.stopAll(), 1);
+  await waitUntil(() => !isProcessAlive(serverPid), 5_000);
 });
