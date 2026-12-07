@@ -164,13 +164,37 @@ interface DispatchResult {
   readonly isError: boolean;
 }
 
+const GATEWAY_TOOLS: ReadonlySet<unknown> = new Set(['tool_search', 'tool_describe', 'tool_call', 'tool_request', 'tool_status']);
+
+/**
+ * The bridge's own mistakes (unknown tool, malformed envelope) are HTTP 400s.
+ * An agent's bad arguments to a known tool come back inside the envelope, as
+ * an MCP tool error the agent can read and correct.
+ */
 async function dispatchMcpTool(engine: GatewayEngine, body: JsonBody): Promise<DispatchResult> {
   const tool = body['tool'];
+  if (!GATEWAY_TOOLS.has(tool)) throw new HttpError(400, `Unknown gateway tool "${String(tool)}"`);
   const args = optionalArgs(body, 'args');
   const clientSessionId = optionalString(body, 'clientSessionId');
   const projectPath = optionalString(body, 'projectPath');
-  const session = clientSessionId !== undefined ? { clientSessionId } : {};
+  try {
+    return await runGatewayTool(engine, tool as string, args, projectPath, clientSessionId);
+  } catch (error) {
+    if (error instanceof HttpError && error.status === 400) {
+      return { ok: false, result: { error: `Invalid arguments for ${String(tool)}: ${error.message}` }, isError: true };
+    }
+    throw error;
+  }
+}
 
+async function runGatewayTool(
+  engine: GatewayEngine,
+  tool: string,
+  args: JsonBody,
+  projectPath: string | undefined,
+  clientSessionId: string | undefined,
+): Promise<DispatchResult> {
+  const session = clientSessionId !== undefined ? { clientSessionId } : {};
   switch (tool) {
     case 'tool_search': {
       const category = optionalString(args, 'category');
@@ -224,7 +248,7 @@ async function dispatchMcpTool(engine: GatewayEngine, body: JsonBody): Promise<D
       return { ok: true, result: snap, isError: false };
     }
     default:
-      throw new HttpError(400, `Unknown gateway tool "${String(tool)}"`);
+      throw new Error(`Unreachable gateway tool "${tool}"`);
   }
 }
 

@@ -24,9 +24,14 @@ function escapeHtml(text: string): string {
 const RISK_TIERS = ['read-only', 'screen-read', 'write', 'screen-record', 'input-control', 'destructive'];
 const CATEGORIES = ['screen', 'desktop', 'window', 'ocr', 'clipboard', 'media', 'notify', 'terminal', 'browser', 'external-mcp'];
 
-function options(values: readonly string[], allLabel?: string): string {
+function options(values: readonly string[], allLabel?: string, selected?: string): string {
   const all = allLabel === undefined ? '' : `<option value="">${escapeHtml(allLabel)}</option>`;
-  return all + values.map((v) => `<option value="${escapeHtml(v)}">${escapeHtml(v)}</option>`).join('');
+  return (
+    all +
+    values
+      .map((v) => `<option value="${escapeHtml(v)}"${v === selected ? ' selected' : ''}>${escapeHtml(v)}</option>`)
+      .join('')
+  );
 }
 
 export function renderDashboardHtml(opts: DashboardRenderOptions): string {
@@ -99,8 +104,8 @@ export function renderDashboardHtml(opts: DashboardRenderOptions): string {
           <label class="field">Pack id<input type="text" name="id" placeholder="my-server" required></label>
           <label class="field">Title<input type="text" name="title" placeholder="My MCP server" required></label>
           <label class="field">Transport<select name="kind"><option value="stdio">stdio (command)</option><option value="http">HTTP (URL)</option></select></label>
-          <label class="field">Default risk<select name="defaultRisk">${options(RISK_TIERS)}</select></label>
-          <label class="field">Category<select name="category">${options(CATEGORIES)}</select></label>
+          <label class="field">Default risk<select name="defaultRisk">${options(RISK_TIERS, undefined, 'write')}</select></label>
+          <label class="field">Category<select name="category">${options(CATEGORIES, undefined, 'external-mcp')}</select></label>
           <label class="field" data-transport="stdio">Command<input type="text" name="command" placeholder="node"></label>
           <label class="field" data-transport="http" hidden>URL<input type="text" name="url" placeholder="http://127.0.0.1:3000/mcp"></label>
         </div>
