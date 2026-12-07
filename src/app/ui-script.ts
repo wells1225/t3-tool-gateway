@@ -402,7 +402,7 @@ export const DASHBOARD_SCRIPT = String.raw`
   /** Resolves true once the server is registered (a failed sync still leaves it registered). */
   function addServer(config) {
     return api('POST', '/api/v1/servers', config)
-      .then(function () { return syncServer(config.id); })
+      .then(function (r) { return syncServer((r && r.server && r.server.id) || config.id || config.presetId); })
       .then(function () { return true; })
       .catch(function (err) { showError(err); return false; });
   }
@@ -437,7 +437,7 @@ export const DASHBOARD_SCRIPT = String.raw`
           registered[p.id]
             ? btn('Registered', '', function () {}, { disabled: true })
             : btn('Add & Sync', 'primary', function () {
-              addServer(Object.assign({}, p, { cachedTools: [] }));
+              addServer({ presetId: p.id });
             })
         ])
       ]);

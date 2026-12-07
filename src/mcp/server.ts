@@ -45,6 +45,7 @@ const GATEWAY_TOOL_NAMES: ReadonlySet<string> = new Set(GATEWAY_MCP_TOOLS.map((t
 export interface GatewayDispatchContext {
   readonly clientSessionId?: string;
   readonly projectPath?: string;
+  readonly signal?: AbortSignal;
 }
 
 export interface GatewayDispatchResult {
@@ -123,6 +124,7 @@ export async function dispatchGatewayMcpTool(
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           ...(context.projectPath !== undefined ? { projectPath: context.projectPath } : {}),
           ...(context.clientSessionId !== undefined ? { clientSessionId: context.clientSessionId } : {}),
+          ...(context.signal !== undefined ? { signal: context.signal } : {}),
         });
         return done(response.ok, response);
       }
@@ -136,6 +138,7 @@ export async function dispatchGatewayMcpTool(
           reason,
           ...(durationMinutes !== undefined ? { durationMinutes } : {}),
           ...(context.clientSessionId !== undefined ? { clientSessionId: context.clientSessionId } : {}),
+          ...(context.signal !== undefined ? { signal: context.signal } : {}),
         });
         return done(response.ok, response);
       }

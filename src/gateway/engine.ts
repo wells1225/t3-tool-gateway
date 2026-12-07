@@ -94,6 +94,7 @@ export interface ToolCallInput {
   readonly timeoutMs?: number;
   readonly projectPath?: string;
   readonly clientSessionId?: string;
+  readonly signal?: AbortSignal;
 }
 
 export interface ToolCallResponse {
@@ -117,6 +118,7 @@ export interface PackRequestInput {
   readonly reason: string;
   readonly durationMinutes?: number;
   readonly clientSessionId?: string;
+  readonly signal?: AbortSignal;
 }
 
 export interface PackRequestResponse {
@@ -172,6 +174,7 @@ export class GatewayEngine {
   readonly auditLog: AuditLog;
 
   #policy: PolicyConfig;
+  #gatewayPort: number | undefined;
   readonly #listeners = new Set<(event: GatewayEvent) => void>();
 
   constructor(options: GatewayEngineOptions = {}) {
@@ -232,6 +235,38 @@ export class GatewayEngine {
     return () => {
       this.#listeners.delete(listener);
     };
+  }
+
+  /** Set the bound loopback daemon port (1..65535) so hard guards block dashboard URLs on that port too. */
+  setGatewayPort(port: number | undefined): void {
+    if (port === undefined) {
+      this.#gatewayPort = undefined;
+      return;
+    }
+    if (Number.isInteger(port) && port >= 1 && port <= 65535) {
+      this.#gatewayPort = port;
+    }
+  }
+
+  #gatewayPortOpt(): { readonly gatewayPort?: number } {
+    return this.#gatewayPort !== undefined ? { gatewayPort: this.#gatewayPort } : {};
+  }
+
+  async #awaitApproval(record: ApprovalRecord, promise: Promise<ApprovalRecord>, signal: AbortSignal | undefined): Promise<ApprovalRecord> {
+    if (!signal) return promise;
+    const onAbort = (): void => {
+      this.approvalGate.cancelRequest(record.id, 'Caller disconnected');
+    };
+    if (signal.aborted) {
+      onAbort();
+      return promise;
+    }
+    signal.addEventListener('abort', onAbort, { once: true });
+    try {
+      return await promise;
+    } finally {
+      signal.removeEventListener('abort', onAbort);
+    }
   }
 
   #emit(event: GatewayEvent): void {
@@ -307,6 +342,7 @@ export class GatewayEngine {
       tool: { id: tool.id, packId: tool.packId, risk: tool.risk },
       args: {},
       activeLeases: this.approvalGate.listActiveLeases(),
+      ...this.#gatewayPortOpt(),
     });
     const approvalHint =
       dryVerdict.kind === 'allow'
@@ -379,6 +415,7 @@ export class GatewayEngine {
       args,
       ...(input.projectPath !== undefined ? { projectPath: input.projectPath } : {}),
       activeLeases: this.approvalGate.listActiveLeases(),
+      ...this.#gatewayPortOpt(),
     });
 
     if (verdict.kind === 'deny') {
@@ -452,7 +489,7 @@ export class GatewayEngine {
         note: `approvalId=${record.id}`,
       });
 
-      const resolved = await promise;
+      const resolved = await this.#awaitApproval(record, promise, input.signal);
       if (resolved.status !== 'approved') {
         const denyCode: PolicyDenyCode = resolved.status === 'expired' ? 'APPROVAL_TIMEOUT' : 'APPROVAL_DENIED';
         const reason =
@@ -628,16 +665,17 @@ export class GatewayEngine {
         : effectivePolicy.defaultPackLeaseMs;
 
     if (effectivePolicy.approvalMode === 'auto-allow-guarded') {
-      const lease = this.approvalGate.grantPackLease(packId, highestRisk, durationMs, input.reason);
+      // Do not mint a lingering PackLease in auto-allow-guarded mode (avoids outliving a switch back to risk-tiered
+      // and respects explicit owner ask/deny rules evaluated per call).
       this.auditLog.record({
         eventType: 'tool_request',
         packId,
         risk: highestRisk,
         verdict: 'allow',
         status: 'ok',
-        note: `auto-lease ${lease.id}`,
+        note: 'auto-allow-guarded active (no persistent lease minted)',
       });
-      return { ok: true, packId, granted: true, lease };
+      return { ok: true, packId, granted: true };
     }
 
     if (!this.interactiveApprovals) {
@@ -677,7 +715,7 @@ export class GatewayEngine {
       note: `approvalId=${record.id}`,
     });
 
-    const resolved = await promise;
+    const resolved = await this.#awaitApproval(record, promise, input.signal);
     if (resolved.status === 'approved') {
       const lease =
         resolved.leaseId !== undefined
@@ -756,12 +794,19 @@ export class GatewayEngine {
     if (parsed.corrupt) {
       throw new Error('Invalid policy configuration (rejected to preserve fail-closed invariants).');
     }
+    const prevMode = this.#policy.approvalMode;
     safeWriteFile(this.policyPath, serializePolicyConfig(parsed), 0o600);
     this.#policy = parsed;
+    const tightened =
+      (prevMode === 'auto-allow-guarded' && parsed.approvalMode !== 'auto-allow-guarded') ||
+      (prevMode !== 'strict-prompt' && parsed.approvalMode === 'strict-prompt');
+    if (tightened) {
+      this.approvalGate.revokeAllLeases(`Approval mode tightened to ${parsed.approvalMode}`);
+    }
     this.auditLog.record({
       eventType: 'policy_update',
       status: 'ok',
-      note: `approvalMode=${parsed.approvalMode}`,
+      note: `approvalMode=${parsed.approvalMode}${tightened ? ' (leases revoked)' : ''}`,
     });
     this.#emit({ kind: 'policy', approvalMode: parsed.approvalMode, updatedAt: new Date().toISOString() });
     return parsed;
@@ -781,6 +826,7 @@ export class GatewayEngine {
       args,
       ...(projectPath !== undefined ? { projectPath } : {}),
       activeLeases: this.approvalGate.listActiveLeases(),
+      ...this.#gatewayPortOpt(),
     });
     return { ok: true, verdict };
   }
