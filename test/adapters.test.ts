@@ -397,10 +397,14 @@ ConvertTo-Json -InputObject @{ private = [bool](Test-TtgPrivate ([IntPtr][int64]
       assert.match(text, /GATEWAY/);
     }));
 
-  test('screen.screenshot writes a real PNG artifact that is cleaned up', async () => {
+  test('screen.screenshot writes a real PNG artifact that is cleaned up', async (t) => {
     let artifactPath = '';
     await withTempDir(async (dir) => {
       const res = await registry.execute('screen.screenshot', {}, makeCtx('win32', dir));
+      if (!res.ok && res.error?.includes('Windows desktop is locked')) {
+        t.skip('Windows desktop is locked or display is asleep during unattended test run');
+        return;
+      }
       assert.ok(res.ok, res.error);
       const data = res.data as { path: string; width: number; height: number; displayIndex: number };
       artifactPath = data.path;
@@ -412,6 +416,8 @@ ConvertTo-Json -InputObject @{ private = [bool](Test-TtgPrivate ([IntPtr][int64]
       assert.deepEqual(res.artifacts, [{ path: data.path, mimeType: 'image/png', sizeBytes: statSync(data.path).size }]);
       assert.ok(bytes.length > 1000);
     });
-    assert.ok(artifactPath !== '' && !existsSync(artifactPath));
+    if (artifactPath !== '') {
+      assert.ok(!existsSync(artifactPath));
+    }
   });
 });

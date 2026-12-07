@@ -242,7 +242,16 @@ async function captureWin32(req: ScreenshotRequest, hwnd: string | undefined, ou
     env['TTG_REGION_H'] = String(req.region.height);
   } else if (req.displayIndex !== undefined) env['TTG_DISPLAY_INDEX'] = String(req.displayIndex);
   const res = await runPowerShellJson(WIN32_SCREENSHOT_SCRIPT, { timeoutMs: ctx.timeoutMs, env });
-  if (!res.ok) return res;
+  if (!res.ok) {
+    if (res.error.includes('CopyFromScreen') && res.error.includes('handle is invalid')) {
+      return {
+        ok: false,
+        error:
+          'Cannot capture display while Windows desktop is locked or display is asleep (CopyFromScreen: The handle is invalid). Unlock the session and retry.',
+      };
+    }
+    return res;
+  }
   const v = res.value as Record<string, unknown>;
   if (v['refused'] === true) return { ok: false, error: PRIVATE_REFUSAL };
   const idx = typeof v['displayIndex'] === 'number' && v['displayIndex'] >= 0 ? v['displayIndex'] : null;

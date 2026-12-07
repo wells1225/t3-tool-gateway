@@ -110,10 +110,10 @@ const PRESET_BUILDERS: readonly PresetBuilder[] = [
   },
   (ctx) => {
     const dir = join(ctx.home, '.t3', 'projects', 't3-agent-hub');
-    const cli = join(dir, 'src', 'cli.ts');
+    const cli = join(dir, 'src', 'cli', 'main.ts');
     const detected = ctx.exists(cli);
     return {
-      preset: base('t3-agent-hub', 'T3 Agent Hub', 'Cross-agent messaging and coordination hub for T3 sessions.', 'external-mcp', 'write', {
+      preset: base('t3-agent-hub', 'T3 Agent Hub', 'Local tmux, Mac/Linux computer control, and pooled Chromium hub daemon for T3 sessions.', 'external-mcp', 'write', {
         kind: 'stdio',
         command: ctx.nodeBin,
         args: [cli, 'mcp'],
