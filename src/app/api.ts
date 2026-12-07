@@ -520,6 +520,11 @@ export async function handleGatewayRequest(ctx: ApiContext, req: IncomingMessage
       serveDashboard(ctx, res);
       return;
     }
+    if (url.pathname === '/favicon.ico') {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
 
     const segments = decodeSegments(url.pathname);
     if (segments[0] !== 'api' || segments[1] !== 'v1') throw new HttpError(404, 'Not found');
