@@ -346,8 +346,38 @@ test('mcp-dispatch serves search, describe, status, and pack requests', async (t
   assert.equal(revoked.status, 200);
   assert.deepEqual((await call(handle, 'GET', '/api/v1/approvals')).json.leases, []);
 
+  const badArgs = await dispatch(handle, 'tool_call', { toolId: 'screen.screenshot', timeoutMs: 'soon' });
+  assert.equal(badArgs.status, 200, 'bad arguments to a known tool stay inside the MCP envelope');
+  assert.equal(badArgs.json.ok, false);
+  assert.equal(badArgs.json.isError, true);
+  assert.match(badArgs.json.result.error, /Invalid arguments for tool_call/);
+
   const bogus = await call(handle, 'POST', '/api/v1/mcp-dispatch', { auth: 'bearer', body: { tool: 'rm_rf' } });
   assert.equal(bogus.status, 400);
+  const notObject = await call(handle, 'POST', '/api/v1/mcp-dispatch', { auth: 'bearer', body: [] });
+  assert.equal(notObject.status, 400);
+});
+
+test('the policy round-trips through PUT, rejects unknown keys, and pack switches disable tools', async (t) => {
+  const handle = await boot(t);
+
+  const policy = (await call(handle, 'GET', '/api/v1/policy')).json as Record<string, unknown>;
+  const privateApps = [...(policy['privateApps'] as string[]), 'Test Vault App'];
+  const saved = await call(handle, 'PUT', '/api/v1/policy', { auth: 'csrf', body: { ...policy, privateApps } });
+  assert.equal(saved.status, 200, saved.text);
+  assert.deepEqual((await call(handle, 'GET', '/api/v1/policy')).json.privateApps, privateApps);
+
+  const extraKey = await call(handle, 'PUT', '/api/v1/policy', { auth: 'csrf', body: { ...policy, surprise: true } });
+  assert.equal(extraKey.status, 400);
+  assert.deepEqual((await call(handle, 'GET', '/api/v1/policy')).json.privateApps, privateApps, 'a rejected PUT changes nothing');
+
+  const off = await call(handle, 'POST', '/api/v1/packs/clipboard/enabled', { auth: 'csrf', body: { enabled: false } });
+  assert.equal(off.status, 200, off.text);
+  const tools = (await call(handle, 'GET', '/api/v1/tools')).json.tools as { id: string; packId: string; state: string }[];
+  const clipboard = tools.filter((tool) => tool.packId === 'clipboard');
+  assert.ok(clipboard.length > 0);
+  assert.ok(clipboard.every((tool) => tool.state === 'disabled'));
+  assert.ok(tools.some((tool) => tool.packId !== 'clipboard' && tool.state !== 'disabled'));
 });
 
 test('the SSE stream delivers policy events and closes cleanly', async (t) => {

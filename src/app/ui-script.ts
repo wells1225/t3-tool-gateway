@@ -39,6 +39,7 @@ export const DASHBOARD_SCRIPT = String.raw`
     audit: [],
     auditLoaded: false,
     healthLoaded: false,
+    testResults: {},
     tab: 'approvals'
   };
 
@@ -171,7 +172,11 @@ export const DASHBOARD_SCRIPT = String.raw`
   var tabs = Array.prototype.slice.call(document.querySelectorAll('.tab'));
   function selectTab(name) {
     state.tab = name;
-    tabs.forEach(function (tab) { tab.setAttribute('aria-selected', tab.dataset.tab === name ? 'true' : 'false'); });
+    tabs.forEach(function (tab) {
+      var selected = tab.dataset.tab === name;
+      tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+      if (selected) tab.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    });
     Array.prototype.forEach.call(document.querySelectorAll('section.panel'), function (panel) {
       panel.classList.toggle('active', panel.id === 'panel-' + name);
     });
@@ -291,9 +296,16 @@ export const DASHBOARD_SCRIPT = String.raw`
       .then(function () { toast(id + (enabled ? ' enabled' : ' disabled')); scheduleRefresh('tools'); })
       .catch(showError);
   }
+  function showTestResult(output, r) {
+    fill(output, [
+      pill(r.ok ? 'ok' : 'error', r.ok ? 'status-ok' : 'status-error'),
+      h('pre', { text: JSON.stringify(r.result, null, 2) })
+    ]);
+  }
   function toolCard(tool) {
     var full = state.toolsById[tool.id] || tool;
     var output = h('div');
+    if (state.testResults[tool.id]) showTestResult(output, state.testResults[tool.id]);
     var schemaPre = h('pre');
     var schema = h('details', { className: 'schema', on: { toggle: function () {
       if (schema.open) schemaPre.textContent = JSON.stringify(full.inputSchema || {}, null, 2);
@@ -305,10 +317,10 @@ export const DASHBOARD_SCRIPT = String.raw`
         b.disabled = true;
         api('POST', '/api/v1/mcp-dispatch', { tool: 'tool_call', args: { toolId: tool.id, args: {} }, clientSessionId: 'dashboard' })
           .then(function (r) {
-            fill(output, [
-              pill(r.ok ? 'ok' : 'error', r.ok ? 'status-ok' : 'status-error'),
-              h('pre', { text: JSON.stringify(r.result, null, 2) })
-            ]);
+            // Kept in state: a cold external tool starts its server, and the re-render that follows replaces this card.
+            state.testResults[tool.id] = r;
+            if (output.isConnected) showTestResult(output, r);
+            else renderTools();
           })
           .catch(showError)
           .finally(function () { b.disabled = false; });
@@ -387,10 +399,12 @@ export const DASHBOARD_SCRIPT = String.raw`
   };
 
   // ---- External MCP servers ---------------------------------------------------------
+  /** Resolves true once the server is registered (a failed sync still leaves it registered). */
   function addServer(config) {
     return api('POST', '/api/v1/servers', config)
       .then(function () { return syncServer(config.id); })
-      .catch(showError);
+      .then(function () { return true; })
+      .catch(function (err) { showError(err); return false; });
   }
   function syncServer(id) {
     toast('Syncing ' + id + '…');
@@ -501,7 +515,11 @@ export const DASHBOARD_SCRIPT = String.raw`
       idleTtlMs: 5 * 60 * 1000,
       defaultRisk: field('defaultRisk').value,
       cachedTools: []
-    }).then(function () { customForm.reset(); syncTransportFields(); });
+    }).then(function (added) {
+      if (!added) return;
+      customForm.reset();
+      syncTransportFields();
+    });
   });
   field('defaultRisk').value = 'write';
   field('category').value = 'external-mcp';
@@ -540,7 +558,7 @@ export const DASHBOARD_SCRIPT = String.raw`
         markDirty(true);
       } } }, ['allow', 'ask', 'deny'].map(function (effect) { return h('option', { value: effect, text: effect }); }));
       select.value = state.draft.riskPrompts[risk];
-      return h('div', { className: 'row' }, [riskPill(risk), h('span', { className: 'grow' }), select]);
+      return h('div', { className: 'row' }, [riskPill(risk), h('span', { className: 'spacer' }), select]);
     }));
 
     var apps = state.draft.privateApps || [];
