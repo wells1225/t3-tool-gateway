@@ -132,6 +132,14 @@ describe('argument validation and registry', () => {
     assert.equal(await recorder.stopAllRecordings(), 0);
     assert.deepEqual(await new BuiltinAdapterRegistry().stopAllBackgroundTasks(), { stoppedRecordings: 0 });
   });
+
+  test('window.launch_app rejects UNC paths, URLs, scripts, and non-exe Windows paths', async () => {
+    const reg = new BuiltinAdapterRegistry();
+    for (const bad of ['\\\\evil\\share\\run.exe', 'https://example.com', 'file:///c:/x', 'evil.bat', 'run.ps1', 'C:\\tmp\\foo.txt', '..\\cmd.exe']) {
+      const res = await reg.execute('window.launch_app', { app: bad }, makeCtx('win32', '/tmp'));
+      assert.equal(res.ok, false, `expected refusal for ${bad}`);
+    }
+  });
 });
 
 describe('ffmpeg argv builders', () => {

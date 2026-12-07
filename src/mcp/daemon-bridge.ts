@@ -185,15 +185,27 @@ function loopbackHttp(
   });
 }
 
-/** True when something answers HTTP on the port the daemon record names. */
-async function probeHealth(port: number, signal: AbortSignal | undefined): Promise<boolean> {
+/** True only when the recorded T3 Tool Gateway daemon answers /api/v1/health with matching pid and version. */
+async function probeHealth(port: number, expectedPid: number, signal: AbortSignal | undefined): Promise<boolean> {
   const outcome = await loopbackHttp(port, 'GET', '/api/v1/health', { Accept: 'application/json' }, undefined, DAEMON_HEALTH_TIMEOUT_MS, signal);
-  return outcome.kind === 'response';
+  if (outcome.kind !== 'response' || outcome.status !== 200) return false;
+  try {
+    const parsed: unknown = JSON.parse(outcome.body);
+    return (
+      isRecord(parsed) &&
+      parsed['ok'] === true &&
+      parsed['pid'] === expectedPid &&
+      typeof parsed['version'] === 'string' &&
+      parsed['version'].length > 0
+    );
+  } catch {
+    return false;
+  }
 }
 
 export async function isDaemonRunning(stateDir: string): Promise<boolean> {
   const info = readDaemonRuntimeInfo(stateDir);
-  return info !== null && isProcessAlive(info.pid) && (await probeHealth(info.port, undefined));
+  return info !== null && isProcessAlive(info.pid) && (await probeHealth(info.port, info.pid, undefined));
 }
 
 function scrub(text: string, token: string): string {
@@ -222,7 +234,7 @@ async function sendToDaemon(
   const info = readDaemonRuntimeInfo(stateDir);
   if (info === null || !isProcessAlive(info.pid)) return { kind: 'unreachable' };
   const where = `${info.host}:${info.port}`;
-  if (!(await probeHealth(info.port, signal))) {
+  if (!(await probeHealth(info.port, info.pid, signal))) {
     if (signal?.aborted) return { kind: 'failed', error: `Call to the T3 Tool Gateway daemon at ${where} was cancelled.` };
     return { kind: 'unreachable' };
   }
