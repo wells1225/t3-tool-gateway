@@ -1,0 +1,25 @@
+{
+  "name": "t3-tool-gateway",
+  "version": "0.1.0",
+  "description": "Cross-platform on-demand backend tool selector, lazy MCP proxy, OS tool packs, and fail-closed approval gateway for T3 Code.",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "t3-tool-gateway": "./src/cli.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "node scripts/run-tests.mjs --no-typecheck",
+    "check": "node scripts/run-tests.mjs",
+    "mcp": "node src/cli.ts mcp",
+    "app": "node src/cli.ts app --port 47920",
+    "install:t3": "node scripts/install-t3.mjs"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "@types/node": "^24.0.0"
+  }
+}
