@@ -96,7 +96,12 @@ export async function dispatchGatewayMcpTool(
           ...(riskMax !== undefined ? { riskMax } : {}),
           ...(limit !== undefined ? { limit } : {}),
         });
-        return done(true, hits.length > 0 ? { hits } : { hits, hint: 'No tools matched. Try broader keywords, or tool_status to see what is installed.' });
+        return done(
+          true,
+          hits.length > 0
+            ? { hits, totalReturned: hits.length }
+            : { hits, totalReturned: 0, hint: 'No tools matched. Try broader keywords, or tool_status to see what is installed.' },
+        );
       }
       case 'tool_describe': {
         const { toolId } = args;

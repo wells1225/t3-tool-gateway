@@ -21,8 +21,8 @@ import {
   TOOL_CATEGORIES,
   dispatchGatewayMcpTool,
   dispatchViaDaemon,
-  isDaemonRunning,
   isToolCategory,
+  requestDaemonApi,
   requestDaemonEmergencyStop,
   runStdioMcpServer,
 } from './mcp/index.ts';
@@ -192,15 +192,6 @@ function parseInteger(name: string, raw: string, min: number, max: number): numb
   return value;
 }
 
-/** Writes to the state dir do not reach a daemon that already loaded it, so say so. */
-async function daemonNote(args: ParsedArgs): Promise<Record<string, unknown>> {
-  if (!(await isDaemonRunning(stateDirOf(args)))) return {};
-  return {
-    daemonRunning: true,
-    note: 'A running T3 Tool Gateway daemon keeps the config it loaded. Change this in its UI, or restart it, for the daemon to apply it.',
-  };
-}
-
 async function dispatchPreferDaemon(args: ParsedArgs, tool: string, toolArgs: Readonly<Record<string, unknown>>): Promise<GatewayDispatchResult> {
   const context = { clientSessionId: 'cli', projectPath: process.cwd() };
   const viaDaemon = await dispatchViaDaemon(stateDirOf(args), { tool, args: toolArgs, ...context });
@@ -273,15 +264,35 @@ async function addExternalServer(args: ParsedArgs, io: CliIo): Promise<number> {
       };
     }
 
+    const liveAdd = await requestDaemonApi(stateDirOf(args), 'POST', '/api/v1/servers', config);
+    if (liveAdd.reachable) {
+      if (!liveAdd.ok) {
+        printJson(io, { viaDaemon: true, ok: false, ...(liveAdd.status !== undefined ? { status: liveAdd.status } : {}), result: liveAdd.result });
+        return 1;
+      }
+      const summary = { packId: config.id, title: config.title, transport: config.transport.kind, defaultRisk: config.defaultRisk, registered: true, viaDaemon: true };
+      if (!args.booleans.has('sync')) {
+        printJson(io, { ...summary, toolCount: 0, hint: `Run "t3-tool-gateway mcp-sync ${config.id}" to load its tools.` });
+        return 0;
+      }
+      const liveSync = await requestDaemonApi(stateDirOf(args), 'POST', `/api/v1/servers/${encodeURIComponent(config.id)}/sync`, {}, 60_000);
+      if (!liveSync.reachable || !liveSync.ok) {
+        printJson(io, { ...summary, toolCount: 0, syncError: liveSync.reachable ? liveSync.result : 'Daemon unreachable during sync' });
+        return 1;
+      }
+      printJson(io, { ...summary, ...(typeof liveSync.result === 'object' && liveSync.result !== null ? liveSync.result : { result: liveSync.result }) });
+      return 0;
+    }
+
     const saved = engine.upsertExternalServer(config);
     const summary = { packId: saved.id, title: saved.title, transport: saved.transport.kind, defaultRisk: saved.defaultRisk, registered: true };
     if (!args.booleans.has('sync')) {
-      printJson(io, { ...summary, toolCount: 0, hint: `Run "t3-tool-gateway mcp-sync ${saved.id}" to load its tools.`, ...(await daemonNote(args)) });
+      printJson(io, { ...summary, toolCount: 0, hint: `Run "t3-tool-gateway mcp-sync ${saved.id}" to load its tools.` });
       return 0;
     }
     try {
       const synced = await engine.syncExternalServer(saved.id);
-      printJson(io, { ...summary, ...synced, ...(await daemonNote(args)) });
+      printJson(io, { ...summary, ...synced });
       return 0;
     } catch (error) {
       printJson(io, { ...summary, toolCount: 0, syncError: error instanceof Error ? error.message : String(error) });
@@ -360,13 +371,24 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
   policy: async (args, io) => {
     const mode = args.values.get('approval-mode');
     if (mode !== undefined && !isApprovalMode(mode)) throw new UsageError(`--approval-mode must be one of: ${APPROVAL_MODES.join(', ')}.`);
+    if (mode !== undefined) {
+      const live = await requestDaemonApi(stateDirOf(args), 'POST', '/api/v1/policy/approval-mode', { approvalMode: mode });
+      if (live.reachable) {
+        if (!live.ok) {
+          printJson(io, { viaDaemon: true, ok: false, ...(live.status !== undefined ? { status: live.status } : {}), result: live.result });
+          return 1;
+        }
+        printJson(io, { approvalMode: mode, updated: true, viaDaemon: true });
+        return 0;
+      }
+    }
     return withEngine(args, async (engine) => {
       if (mode === undefined) {
         printJson(io, { policyPath: engine.policyPath, ...engine.getPolicy() });
         return 0;
       }
       const updated = engine.setApprovalMode(mode);
-      printJson(io, { policyPath: engine.policyPath, approvalMode: updated.approvalMode, updated: true, ...(await daemonNote(args)) });
+      printJson(io, { policyPath: engine.policyPath, approvalMode: updated.approvalMode, updated: true });
       return 0;
     });
   },
@@ -375,6 +397,15 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     const enable = args.booleans.has('enable');
     if (enable === args.booleans.has('disable')) throw new UsageError('pack needs exactly one of --enable or --disable.');
     const packId = requirePackId(args.positionals[0]);
+    const live = await requestDaemonApi(stateDirOf(args), 'POST', `/api/v1/packs/${encodeURIComponent(packId)}/enabled`, { enabled: enable });
+    if (live.reachable) {
+      if (!live.ok) {
+        printJson(io, { viaDaemon: true, ok: false, ...(live.status !== undefined ? { status: live.status } : {}), result: live.result });
+        return 1;
+      }
+      printJson(io, { packId, enabled: enable, viaDaemon: true });
+      return 0;
+    }
     return withEngine(args, async (engine) => {
       const known =
         engine.listAllToolsWithState().some((tool) => tool.packId === packId) || engine.listExternalServers().some((s) => s.id === packId);
@@ -383,7 +414,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
         return 1;
       }
       engine.setPackEnabled(packId, enable);
-      printJson(io, { packId, enabled: enable, ...(await daemonNote(args)) });
+      printJson(io, { packId, enabled: enable });
       return 0;
     });
   },
@@ -414,24 +445,42 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
 
   'mcp-sync': async (args, io) => {
     const packId = requirePackId(args.positionals[0]);
+    const live = await requestDaemonApi(stateDirOf(args), 'POST', `/api/v1/servers/${encodeURIComponent(packId)}/sync`, {}, 60_000);
+    if (live.reachable) {
+      if (!live.ok) {
+        printJson(io, { viaDaemon: true, ok: false, ...(live.status !== undefined ? { status: live.status } : {}), result: live.result });
+        return 1;
+      }
+      printJson(io, { packId, viaDaemon: true, ...(typeof live.result === 'object' && live.result !== null ? live.result : { result: live.result }) });
+      return 0;
+    }
     return withEngine(args, async (engine) => {
       if (engine.listExternalServers().every((server) => server.id !== packId)) {
         io.stderr(`t3-tool-gateway: external server "${packId}" is not registered.\n`);
         return 1;
       }
-      printJson(io, { packId, ...(await engine.syncExternalServer(packId)), ...(await daemonNote(args)) });
+      printJson(io, { packId, ...(await engine.syncExternalServer(packId)) });
       return 0;
     });
   },
 
   'mcp-remove': async (args, io) => {
     const packId = requirePackId(args.positionals[0]);
+    const live = await requestDaemonApi(stateDirOf(args), 'DELETE', `/api/v1/servers/${encodeURIComponent(packId)}`);
+    if (live.reachable) {
+      if (!live.ok) {
+        printJson(io, { viaDaemon: true, ok: false, ...(live.status !== undefined ? { status: live.status } : {}), result: live.result });
+        return 1;
+      }
+      printJson(io, { packId, removed: true, viaDaemon: true });
+      return 0;
+    }
     return withEngine(args, async (engine) => {
       if (!(await engine.removeExternalServer(packId))) {
         io.stderr(`t3-tool-gateway: external server "${packId}" is not registered.\n`);
         return 1;
       }
-      printJson(io, { packId, removed: true, ...(await daemonNote(args)) });
+      printJson(io, { packId, removed: true });
       return 0;
     });
   },

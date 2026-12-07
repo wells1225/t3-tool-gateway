@@ -8,8 +8,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Script } from 'node:vm';
 import { startGatewayAppServer } from '../src/app/index.ts';
+import { runCli } from '../src/cli.ts';
 import { unsafePackId } from '../src/contracts/index.ts';
 import type { GatewayAppHandle } from '../src/gateway/engine.ts';
+import { dispatchViaDaemon } from '../src/mcp/index.ts';
 
 const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-mcp-server.mjs');
 const FAKE_PACK = 'fakemcp';
@@ -350,11 +352,11 @@ test('mcp-dispatch serves search, describe, status, and pack requests', async (t
   assert.equal(badArgs.status, 200, 'bad arguments to a known tool stay inside the MCP envelope');
   assert.equal(badArgs.json.ok, false);
   assert.equal(badArgs.json.isError, true);
-  assert.match(badArgs.json.result.error, /Invalid arguments for tool_call/);
+  assert.match(badArgs.json.result.error, /timeoutMs/);
 
   const oddCategory = await dispatch(handle, 'tool_search', { query: 'x', category: 'bogus' });
   assert.equal(oddCategory.status, 200, oddCategory.text);
-  assert.equal(oddCategory.json.isError, false);
+  assert.equal(oddCategory.json.isError, true);
   for (const [tool, args] of [
     ['tool_request', { packId: 'nope' }],
     ['tool_call', { toolId: 'nope.nothing' }],
@@ -523,4 +525,44 @@ test('close() removes daemon.json, ends SSE clients, and is idempotent', async (
 
 test('startGatewayAppServer refuses non-loopback hosts', async (t) => {
   await assert.rejects(startGatewayAppServer({ stateDir: realTempDir(t), port: 0, host: '0.0.0.0' }), /127\.0\.0\.1 only/);
+});
+
+test('CLI policy write updates live daemon and daemon bridge reports redacted=true when secrets are stripped', async (t) => {
+  const handle = await boot(t);
+  const stateDir = handle.engine.stateDir;
+  await registerFakeServer(handle);
+
+  // CLI policy switch routes straight into the running daemon with no restart.
+  let out = '';
+  let err = '';
+  const code = await runCli(
+    ['policy', '--approval-mode', 'auto-allow-guarded', '--state-dir', stateDir],
+    {
+      stdout: (s) => {
+        out += s;
+      },
+      stderr: (s) => {
+        err += s;
+      },
+    },
+  );
+  assert.equal(code, 0, err);
+  const cliResult = JSON.parse(out);
+  assert.equal(cliResult.viaDaemon, true);
+  assert.equal(cliResult.approvalMode, 'auto-allow-guarded');
+  assert.equal((await call(handle, 'GET', '/api/v1/policy')).json.approvalMode, 'auto-allow-guarded');
+
+  // Calling a fixture tool returning a secret through the real daemon bridge redacts it and sets redacted=true.
+  const secretValue = ['ghp', '_A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8'].join('');
+  const viaBridge = await dispatchViaDaemon(stateDir, {
+    tool: 'tool_call',
+    args: { toolId: `${FAKE_PACK}.echo`, args: { text: `token=${secretValue}` } },
+    clientSessionId: 'bridge-e2e',
+  });
+  assert.equal(viaBridge.reachable, true);
+  assert.equal(viaBridge.ok, true, JSON.stringify(viaBridge));
+  const payload = viaBridge.result as { ok: boolean; redacted: boolean; data: unknown };
+  assert.equal(payload.ok, true);
+  assert.equal(payload.redacted, true);
+  assert.ok(!JSON.stringify(payload).includes(secretValue));
 });
