@@ -352,6 +352,24 @@ test('mcp-dispatch serves search, describe, status, and pack requests', async (t
   assert.equal(badArgs.json.isError, true);
   assert.match(badArgs.json.result.error, /Invalid arguments for tool_call/);
 
+  const oddCategory = await dispatch(handle, 'tool_search', { query: 'x', category: 'bogus' });
+  assert.equal(oddCategory.status, 200, oddCategory.text);
+  assert.equal(oddCategory.json.isError, false);
+  for (const [tool, args] of [
+    ['tool_request', { packId: 'nope' }],
+    ['tool_call', { toolId: 'nope.nothing' }],
+  ] as const) {
+    const refused = await dispatch(handle, tool, args);
+    assert.equal(refused.status, 200, `${tool}: ${refused.text}`);
+    assert.equal(refused.json.isError, true, tool);
+  }
+
+  for (const path of ['/health', '/status', '/policy', '/tools', '/approvals', '/servers', '/audit']) {
+    const reply = await call(handle, 'GET', `/api/v1${path}`);
+    assert.equal(reply.status, 200, path);
+    assert.ok(!reply.text.includes(handle.apiToken), `the API token must never appear in ${path}`);
+  }
+
   const bogus = await call(handle, 'POST', '/api/v1/mcp-dispatch', { auth: 'bearer', body: { tool: 'rm_rf' } });
   assert.equal(bogus.status, 400);
   const notObject = await call(handle, 'POST', '/api/v1/mcp-dispatch', { auth: 'bearer', body: [] });
