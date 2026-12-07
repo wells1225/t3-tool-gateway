@@ -80,6 +80,7 @@ export async function startGatewayAppServer(options: GatewayAppOptions = {}): Pr
     throw error;
   }
   boundPort = (server.address() as AddressInfo).port;
+  engine.setGatewayPort(boundPort);
 
   const infoPath = daemonInfoPath(engine.stateDir);
   const info: DaemonRuntimeInfo = {
@@ -108,6 +109,7 @@ export async function startGatewayAppServer(options: GatewayAppOptions = {}): Pr
       server.closeAllConnections();
       await closed;
       removeOwnDaemonInfo(infoPath, info.pid, info.port);
+      engine.setGatewayPort(undefined);
       if (ownsEngine) await engine.dispose();
     })();
     return closing;

@@ -53,6 +53,7 @@ interface RouteRequest {
   readonly res: ServerResponse;
   readonly url: URL;
   readonly params: readonly string[];
+  readonly authKind: 'ui-same-origin' | 'bearer';
   readonly body: () => Promise<JsonBody>;
 }
 
@@ -167,7 +168,11 @@ const GATEWAY_TOOLS: ReadonlySet<unknown> = new Set(['tool_search', 'tool_descri
  * An agent's bad arguments to a known tool come back inside the envelope, as
  * an MCP tool error the agent can read and correct, via the shared MCP dispatcher.
  */
-async function dispatchMcpTool(engine: GatewayEngine, body: JsonBody): Promise<GatewayDispatchResult> {
+async function dispatchMcpTool(
+  engine: GatewayEngine,
+  body: JsonBody,
+  signal: AbortSignal,
+): Promise<GatewayDispatchResult> {
   const tool = body['tool'];
   if (!GATEWAY_TOOLS.has(tool)) throw new HttpError(400, `Unknown gateway tool "${String(tool)}"`);
   const args = optionalArgs(body, 'args');
@@ -176,6 +181,7 @@ async function dispatchMcpTool(engine: GatewayEngine, body: JsonBody): Promise<G
   return dispatchGatewayMcpTool(engine, tool as string, args, {
     ...(clientSessionId !== undefined ? { clientSessionId } : {}),
     ...(projectPath !== undefined ? { projectPath } : {}),
+    signal,
   });
 }
 
@@ -235,7 +241,19 @@ const ROUTES: readonly Route[] = [
   {
     method: 'POST',
     segments: ['mcp-dispatch'],
-    handler: async ({ ctx, body }) => dispatchMcpTool(ctx.engine, await body()),
+    handler: async ({ ctx, res, body }) => {
+      const payload = await body();
+      const controller = new AbortController();
+      const onClose = (): void => {
+        if (!res.writableEnded) controller.abort();
+      };
+      res.once('close', onClose);
+      try {
+        return await dispatchMcpTool(ctx.engine, payload, controller.signal);
+      } finally {
+        res.off('close', onClose);
+      }
+    },
   },
   { method: 'GET', segments: ['policy'], handler: ({ ctx }) => ctx.engine.getPolicy() },
   {
@@ -348,8 +366,21 @@ const ROUTES: readonly Route[] = [
   {
     method: 'POST',
     segments: ['servers'],
-    handler: async ({ ctx, body }) => {
+    handler: async ({ ctx, authKind, body }) => {
       const raw = await body();
+      const presetId = raw['presetId'];
+      if (typeof presetId === 'string') {
+        const preset = ctx.engine.listPresets().find((info) => info.preset.id === presetId);
+        if (!preset) throw new HttpError(404, `Unknown preset "${presetId}"`);
+        return { ok: true, server: ctx.engine.upsertExternalServer({ ...preset.preset, cachedTools: [] }) };
+      }
+      const transport = raw['transport'];
+      if (isRecord(transport) && transport['kind'] === 'stdio' && authKind !== 'bearer') {
+        throw new HttpError(
+          403,
+          'Custom stdio MCP servers require Bearer authentication (register via CLI: node src/cli.ts mcp-add ...). Curated presets and HTTP MCP servers can be added in the UI.',
+        );
+      }
       try {
         return { ok: true, server: ctx.engine.upsertExternalServer(raw) };
       } catch (error) {
@@ -492,7 +523,7 @@ export async function handleGatewayRequest(ctx: ApiContext, req: IncomingMessage
       return parsed.data;
     };
 
-    const result = await matched.route.handler({ ctx, req, res, url, params: matched.params, body });
+    const result = await matched.route.handler({ ctx, req, res, url, params: matched.params, authKind: guard.authKind, body });
     if (result !== undefined) sendJson(res, 200, result);
   } catch (error) {
     if (error instanceof HttpError) sendError(res, error.status, error.message);

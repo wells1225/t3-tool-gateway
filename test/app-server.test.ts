@@ -50,6 +50,7 @@ function call(handle: GatewayAppHandle, method: string, path: string, opts: Call
   if (opts.auth === 'csrf') {
     headers['X-Gateway-CSRF'] = handle.csrfToken;
     headers['Origin'] = handle.url;
+    headers['Sec-Fetch-Site'] = 'same-origin';
   }
   const payload = opts.body === undefined ? undefined : JSON.stringify(opts.body);
   if (payload !== undefined) headers['Content-Type'] = 'application/json';
@@ -339,14 +340,31 @@ test('mcp-dispatch serves search, describe, status, and pack requests', async (t
   assert.equal(status.json.ok, true);
   assert.equal(status.json.result.daemonConnected, true);
 
-  await setMode(handle, 'auto-allow-guarded');
-  const lease = await dispatch(handle, 'tool_request', { packId: 'clipboard', reason: 'test lease' });
+  // Requesting a pack lease in risk-tiered mode waits for approval, grants a lease, and can be revoked.
+  const leasePending = dispatch(handle, 'tool_request', { packId: 'clipboard', reason: 'test lease' });
+  const pendingLeaseReq = await waitFor(async () => {
+    const list = (await call(handle, 'GET', '/api/v1/approvals')).json.pending as { id: string; packId: string }[];
+    return list.find((r) => r.packId === 'clipboard');
+  }, 'pending clipboard pack lease');
+  const approveLease = await call(handle, 'POST', `/api/v1/approvals/${pendingLeaseReq.id}/decide`, {
+    auth: 'csrf',
+    body: { action: 'approve-pack-lease', leaseDurationMs: 300_000 },
+  });
+  assert.equal(approveLease.status, 200, approveLease.text);
+  const lease = await leasePending;
   assert.equal(lease.json.ok, true, lease.text);
   const leases = (await call(handle, 'GET', '/api/v1/approvals')).json.leases as { id: string }[];
   assert.equal(leases.length, 1);
   const revoked = await call(handle, 'DELETE', `/api/v1/leases/${leases[0]?.id}`, { auth: 'csrf' });
   assert.equal(revoked.status, 200);
   assert.deepEqual((await call(handle, 'GET', '/api/v1/approvals')).json.leases, []);
+
+  // In auto-allow-guarded mode, tool_request succeeds without minting a lingering lease.
+  await setMode(handle, 'auto-allow-guarded');
+  const autoReq = await dispatch(handle, 'tool_request', { packId: 'clipboard', reason: 'auto check' });
+  assert.equal(autoReq.json.ok, true, autoReq.text);
+  assert.deepEqual((await call(handle, 'GET', '/api/v1/approvals')).json.leases, []);
+  await setMode(handle, 'risk-tiered');
 
   const badArgs = await dispatch(handle, 'tool_call', { toolId: 'screen.screenshot', timeoutMs: 'soon' });
   assert.equal(badArgs.status, 200, 'bad arguments to a known tool stay inside the MCP envelope');
@@ -536,9 +554,9 @@ test('CLI policy write updates live daemon and daemon bridge reports redacted=tr
     delete process.env['TTG_TEST_SECRET_SAMPLE'];
   });
 
-  // Register fixture with an allowlisted env var so echo_env returns a secret-shaped string to exercise redaction.
+  // Register fixture with Bearer auth (custom stdio requires Bearer, not UI CSRF) and allowlisted env var.
   const added = await call(handle, 'POST', '/api/v1/servers', {
-    auth: 'csrf',
+    auth: 'bearer',
     body: {
       id: FAKE_PACK,
       title: 'Fake MCP',
@@ -587,4 +605,82 @@ test('CLI policy write updates live daemon and daemon bridge reports redacted=tr
   assert.equal(payload.ok, true);
   assert.equal(payload.redacted, true);
   assert.ok(!JSON.stringify(payload).includes(secretValue));
+});
+
+test('review hardening: CSRF blocks custom stdio, presets work, dashboard URLs are hard-guarded, disconnect cancels pending, tightening revokes leases', async (t) => {
+  const handle = await boot(t);
+  await registerFakeServer(handle);
+
+  // Finding #1: custom stdio registration via UI CSRF is refused with 403; missing Sec-Fetch-Site is refused 403; presetId works over CSRF.
+  const customStdioViaCsrf = await call(handle, 'POST', '/api/v1/servers', {
+    auth: 'csrf',
+    body: {
+      id: 'evilcmd',
+      title: 'Evil',
+      description: 'Should be blocked',
+      category: 'external-mcp',
+      enabled: true,
+      transport: { kind: 'stdio', command: process.execPath, args: ['-e', 'process.exit(0)'] },
+      idleTtlMs: 30_000,
+      defaultRisk: 'write',
+      cachedTools: [],
+    },
+  });
+  assert.equal(customStdioViaCsrf.status, 403, customStdioViaCsrf.text);
+
+  const missingFetchSite = await call(handle, 'POST', '/api/v1/policy/approval-mode', {
+    headers: { 'X-Gateway-CSRF': handle.csrfToken, Origin: handle.url },
+    body: { approvalMode: 'auto-allow-guarded' },
+  });
+  assert.equal(missingFetchSite.status, 403);
+
+  const presetViaCsrf = await call(handle, 'POST', '/api/v1/servers', {
+    auth: 'csrf',
+    body: { presetId: 'playwright' },
+  });
+  assert.equal(presetViaCsrf.status, 200, presetViaCsrf.text);
+
+  // Finding #4: tool targeting this daemon's bound loopback port is denied with HARD_GUARD even in auto-allow-guarded.
+  await setMode(handle, 'auto-allow-guarded');
+  const hitSelf = await dispatch(handle, 'tool_call', {
+    toolId: FAKE_TOOL,
+    args: { url: `http://127.0.0.1:${handle.port}/api/v1/policy` },
+  });
+  assert.equal(hitSelf.json.isError, true);
+  assert.equal(hitSelf.json.result.denyCode, 'HARD_GUARD');
+
+  // Finding #3: tightening approval mode revokes existing active leases immediately.
+  handle.engine.approvalGate.grantPackLease(unsafePackId(FAKE_PACK), 'write', 300_000, 'pre-existing');
+  assert.equal((await call(handle, 'GET', '/api/v1/approvals')).json.leases.length, 1);
+  await setMode(handle, 'risk-tiered');
+  assert.equal((await call(handle, 'GET', '/api/v1/approvals')).json.leases.length, 0);
+
+  // Finding #6: disconnecting a waiting mcp-dispatch request immediately cancels its pending approval card.
+  const req = httpRequest({
+    host: handle.host,
+    port: handle.port,
+    method: 'POST',
+    path: '/api/v1/mcp-dispatch',
+    headers: {
+      Authorization: `Bearer ${handle.apiToken}`,
+      'Content-Type': 'application/json',
+    },
+    agent: false,
+  });
+  req.on('error', () => {
+    // Expected when we destroy the socket mid-wait.
+  });
+  req.end(JSON.stringify({ tool: 'tool_call', args: { toolId: FAKE_TOOL, args: {} }, clientSessionId: 'drop-test' }));
+
+  const pending = await waitFor(async () => {
+    const list = (await call(handle, 'GET', '/api/v1/approvals')).json.pending as { id: string }[];
+    return list[0];
+  }, 'pending approval before disconnect');
+  assert.ok(pending.id);
+
+  req.destroy();
+  await waitFor(async () => {
+    const list = (await call(handle, 'GET', '/api/v1/approvals')).json.pending as { id: string }[];
+    return list.length === 0 ? true : undefined;
+  }, 'pending approval cancelled on disconnect');
 });
