@@ -8,6 +8,7 @@
  */
 import {
   DEFAULT_APPROVAL_TIMEOUT_MS,
+  DEFAULT_DAEMON_PORT,
   DEFAULT_PACK_LEASE_MS,
   DEFAULT_PRIVATE_APPS,
   HARD_GUARD_PATH_PATTERNS,
@@ -83,6 +84,14 @@ const SCREEN_ACTING_PACKS: ReadonlySet<string> = new Set(['window', 'desktop', '
  * lists the gateway's own state files only under their directory.
  */
 const EXTRA_GUARD_PATTERNS: readonly string[] = ['auth.token', 'owner.token', 'policy.json'];
+
+/**
+ * Loopback names of the gateway's own dashboard. With a gateway port after
+ * them they are a hard-guard hit: a tool call must never reach the page that
+ * approves tool calls.
+ */
+const GATEWAY_LOOPBACK_HOSTS: readonly string[] = ['127.0.0.1', 'localhost', '[::1]'];
+const INVALID_GATEWAY_PORT = '<gateway port that is not a valid port>';
 
 const INVISIBLE_CHARS_RE = /[­؜​-‏‪-‮⁠-⁩﻿]/g;
 const UNSCANNABLE_ARGS = '<arguments that cannot be scanned>';
@@ -436,20 +445,73 @@ export function containsHardGuardPath(args: Readonly<Record<string, unknown>>): 
   return null;
 }
 
+function isValidPort(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= 65535;
+}
+
+/** The ports the dashboard may be on: the default one always, plus the live one when it is known. */
+function gatewayPorts(gatewayPort: number | undefined): readonly number[] {
+  return gatewayPort === undefined || gatewayPort === DEFAULT_DAEMON_PORT
+    ? [DEFAULT_DAEMON_PORT]
+    : [DEFAULT_DAEMON_PORT, gatewayPort];
+}
+
+/**
+ * Find `<loopback host>:<gateway port>` anywhere in `text`, with or without a
+ * scheme, a path or surrounding words. The port must end there: `:479201` is
+ * another port. Matching more than a real URL is the safe side for a deny.
+ */
+function matchGatewayAddress(text: string, ports: readonly number[]): string | null {
+  const candidates = text.includes('%') ? [text, percentDecode(text)] : [text];
+  for (const candidate of candidates) {
+    const normalized = candidate.normalize('NFKC').replace(INVISIBLE_CHARS_RE, '').toLowerCase();
+    for (const host of GATEWAY_LOOPBACK_HOSTS) {
+      for (const port of ports) {
+        const address = `${host}:${port}`;
+        for (let at = normalized.indexOf(address); at !== -1; at = normalized.indexOf(address, at + 1)) {
+          const next = normalized.charAt(at + address.length);
+          if (next === '' || next < '0' || next > '9') return address;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Scan every string in `args` for a loopback address of the gateway's own
+ * dashboard: `127.0.0.1`, `localhost` or `[::1]` followed by the default
+ * daemon port or by `gatewayPort`. Returns the matched address, or `null`
+ * when nothing matched. Arguments that cannot be scanned completely, and a
+ * `gatewayPort` that is not a port, count as a match.
+ */
+export function containsGatewayDashboardUrl(args: Readonly<Record<string, unknown>>, gatewayPort?: number): string | null {
+  if (gatewayPort !== undefined && !isValidPort(gatewayPort)) return INVALID_GATEWAY_PORT;
+  const strings = collectStrings(args);
+  if (strings === null) return UNSCANNABLE_ARGS;
+  const ports = gatewayPorts(gatewayPort);
+  for (const item of strings) {
+    const hit = matchGatewayAddress(item.text, ports);
+    if (hit !== null) return hit;
+  }
+  return null;
+}
+
 // --- Evaluation ------------------------------------------------------------
 
 function deny(code: Extract<PolicyVerdict, { kind: 'deny' }>['code'], reason: string, matchedRuleId?: string): PolicyVerdict {
   return { kind: 'deny', code, reason, ...(matchedRuleId !== undefined ? { matchedRuleId } : {}) };
 }
 
-function ask(risk: RiskTier, reason: string, matchedRuleId?: string): PolicyVerdict {
+function ask(risk: RiskTier, reason: string, matchedRuleId?: string, leaseCanCover: boolean = true): PolicyVerdict {
   return {
     kind: 'ask',
     reason,
     risk,
     ...(matchedRuleId !== undefined ? { matchedRuleId } : {}),
-    // A lease never covers a destructive call by default, so offer "once" there.
-    suggestedScope: risk === 'destructive' ? 'once' : 'pack-lease',
+    // A lease never covers a destructive call by default, and never a call an
+    // explicit ask rule decides, so offer "once" there.
+    suggestedScope: risk === 'destructive' || !leaseCanCover ? 'once' : 'pack-lease',
   };
 }
 
@@ -570,6 +632,9 @@ function evaluate(policy: PolicyConfig, input: PolicyEvalInput): PolicyVerdict {
   if (input.projectPath !== undefined && typeof input.projectPath !== 'string') {
     return deny('GUARD_ERROR', 'Project path must be a string');
   }
+  if (input.gatewayPort !== undefined && !isValidPort(input.gatewayPort)) {
+    return deny('GUARD_ERROR', 'Gateway port must be a whole number from 1 to 65535');
+  }
   const nowMs = input.nowMs === undefined ? Date.now() : input.nowMs;
   if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) return deny('GUARD_ERROR', 'Clock value is not a number');
 
@@ -620,6 +685,12 @@ function evaluate(policy: PolicyConfig, input: PolicyEvalInput): PolicyVerdict {
     const pattern = matchGuardPattern(item.text);
     if (pattern !== null) return deny('HARD_GUARD', `Arguments reference a protected path (${pattern})`);
   }
+  // The gateway's own dashboard: no mode, rule or lease lets a tool call reach it.
+  const dashboardPorts = gatewayPorts(input.gatewayPort);
+  for (const item of strings) {
+    const address = matchGatewayAddress(item.text, dashboardPorts);
+    if (address !== null) return deny('HARD_GUARD', `Arguments reference the gateway's own dashboard (${address})`);
+  }
 
   // --- 4. Explicit deny rules. No lease and no approval switch overrides them.
   const applicable: PolicyRule[] = [];
@@ -632,7 +703,24 @@ function evaluate(policy: PolicyConfig, input: PolicyEvalInput): PolicyVerdict {
     applicable.push(rule);
   }
 
-  // --- 5. Active pack lease.
+  // --- 4b. A risk tier set to deny, in every approval mode. Like a deny rule,
+  // no lease, allow rule or approval switch reopens it.
+  if ((policy.riskPrompts as Record<string, unknown>)[tool.risk] === 'deny') {
+    return deny('CRITICAL_DENY', `Risk tier "${tool.risk}" is set to deny in policy`);
+  }
+
+  // --- 5. The rule that decides this call: project rules first, then global
+  // ones, strictest first. When it is an ask rule the owner wrote it for this
+  // call, so it asks every time: a pack lease does not skip it.
+  const chosen =
+    strictest(applicable.filter((rule) => rule.scope === 'project')) ??
+    strictest(applicable.filter((rule) => rule.scope === 'global'));
+  if (chosen !== null && chosen.effect !== 'allow') {
+    if (chosen.effect !== 'ask') return deny('GUARD_ERROR', 'Policy rule has an unknown effect');
+    return ask(tool.risk, chosen.reason ?? `Policy rule "${chosen.id}" requires approval`, chosen.id, false);
+  }
+
+  // --- 6. Active pack lease.
   const lease = findActiveLease(input.activeLeases, tool, nowMs);
   if (lease !== null) {
     return {
@@ -642,22 +730,12 @@ function evaluate(policy: PolicyConfig, input: PolicyEvalInput): PolicyVerdict {
     };
   }
 
-  // --- 6. Ask and allow rules: project rules first, then global ones.
-  const autoAllow = policy.approvalMode === 'auto-allow-guarded';
-  const chosen =
-    strictest(applicable.filter((rule) => rule.scope === 'project')) ??
-    strictest(applicable.filter((rule) => rule.scope === 'global'));
+  // --- 6b. Allow rules.
   if (chosen !== null) {
-    if (chosen.effect === 'ask') {
-      return ask(tool.risk, chosen.reason ?? `Policy rule "${chosen.id}" requires approval`, chosen.id);
+    if (tool.risk === 'destructive' && policy.approvalMode !== 'auto-allow-guarded') {
+      return ask(tool.risk, `Rule "${chosen.id}" allows this tool, but destructive calls always need approval`, chosen.id);
     }
-    if (chosen.effect === 'allow') {
-      if (tool.risk === 'destructive' && !autoAllow) {
-        return ask(tool.risk, `Rule "${chosen.id}" allows this tool, but destructive calls always need approval`, chosen.id);
-      }
-      return { kind: 'allow', reason: chosen.reason ?? `Allowed by policy rule "${chosen.id}"`, matchedRuleId: chosen.id };
-    }
-    return deny('GUARD_ERROR', 'Policy rule has an unknown effect');
+    return { kind: 'allow', reason: chosen.reason ?? `Allowed by policy rule "${chosen.id}"`, matchedRuleId: chosen.id };
   }
 
   // --- 7. The approval switch.
@@ -669,8 +747,8 @@ function evaluate(policy: PolicyConfig, input: PolicyEvalInput): PolicyVerdict {
     return ask(tool.risk, `Strict-prompt mode asks for every ${tool.risk} tool call`);
   }
   if (policy.approvalMode === 'risk-tiered') {
+    // A tier set to deny never gets here: step 4b refused it.
     const prompt: unknown = (policy.riskPrompts as Record<string, unknown>)[tool.risk];
-    if (prompt === 'deny') return deny('CRITICAL_DENY', `Risk tier "${tool.risk}" is set to deny in policy`);
     if (prompt === 'ask') return ask(tool.risk, `Risk tier "${tool.risk}" requires approval`);
     if (prompt === 'allow') return { kind: 'allow', reason: `Risk tier "${tool.risk}" is allowed by policy` };
     return deny('GUARD_ERROR', `Risk tier "${tool.risk}" has no valid prompt setting`);
@@ -680,9 +758,10 @@ function evaluate(policy: PolicyConfig, input: PolicyEvalInput): PolicyVerdict {
 
 /**
  * Decide one tool call. Order of precedence:
- * corrupt policy, disabled pack or tool, hard guards (private apps and
- * protected paths), explicit deny rules, active pack lease, ask/allow rules
- * (project before global), then the approval switch.
+ * corrupt policy, disabled pack or tool, hard guards (private apps,
+ * protected paths and the gateway's own dashboard), explicit deny rules, a
+ * risk tier set to deny, an explicit ask rule that decides the call (project
+ * before global), active pack lease, allow rules, then the approval switch.
  * Any exception on the way is a `GUARD_ERROR` deny.
  */
 export function evaluateToolCall(policy: PolicyConfig, input: PolicyEvalInput): PolicyVerdict {
