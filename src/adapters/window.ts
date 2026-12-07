@@ -3,7 +3,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import type { AdapterContext, AdapterResult } from '../contracts/index.ts';
+import type { AdapterContext, AdapterResult, Platform } from '../contracts/index.ts';
 import { optInt, optString, reqInt, reqString, type Parsed } from './args.ts';
 import { asArray, execFileAsync, fail, findRunnable, isPrivateMatch, parseJsonOutput, runPowerShellJson, summarizeStderr } from './exec.ts';
 import { PS_LOAD_NATIVE, PS_PRIVATE_GUARD, privateAppsEnv } from './win32-native.ts';
@@ -340,16 +340,33 @@ export async function windowMoveResize(args: Args, ctx: AdapterContext): Promise
     : fail(`wmctrl failed: ${summarizeStderr(res.stderr)}`);
 }
 
-export function validateAppName(app: string): string | null {
+const BLOCKED_WIN_LAUNCH_EXTS = /\.(?:bat|cmd|ps1|psm1|vbs|vbe|js|jse|wsf|wsh|hta|msi|msp|scr|pif|reg|lnk|cpl|inf|jar|com)$/i;
+
+export function validateAppName(app: string, platform?: Platform): string | null {
+  const trimmed = app.trim();
+  if (trimmed === '') return '"app" must not be empty.';
   if (/^\s*-/.test(app)) return '"app" must not start with "-".';
-  if (/[\r\n\t]/.test(app)) return '"app" must be a single line.';
+  if (/[\r\n\t\0]/.test(app)) return '"app" must be a single line.';
+  if (/^(?:\\\\|\/\/)/.test(trimmed)) return '"app" must not be a UNC or network path.';
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed) && !/^[a-zA-Z]:[\\/]/.test(trimmed)) {
+    return '"app" must not be a URL or URI scheme.';
+  }
+  if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(trimmed)) return '"app" must not contain path traversal.';
+  if (platform === 'win32') {
+    if (BLOCKED_WIN_LAUNCH_EXTS.test(trimmed)) {
+      return '"app" cannot launch scripts, installers, or shortcut files.';
+    }
+    if (/[\\/:]/.test(trimmed) && !/\.exe$/i.test(trimmed)) {
+      return 'Windows paths passed to window.launch_app must end with ".exe".';
+    }
+  }
   return null;
 }
 
 export async function windowLaunchApp(args: Args, ctx: AdapterContext): Promise<AdapterResult> {
   const app = reqString(args, 'app', 260);
   if (!app.ok) return fail(app.error);
-  const invalid = validateAppName(app.value);
+  const invalid = validateAppName(app.value, ctx.platform);
   if (invalid) return fail(invalid);
   const refused = refuseIfPrivateText(app.value, ctx.privateApps);
   if (refused) return refused;

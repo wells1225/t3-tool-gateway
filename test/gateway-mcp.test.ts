@@ -377,7 +377,8 @@ async function startMockDaemon(t: test.TestContext, reply: (request: SeenRequest
     req.on('end', () => {
       const request = { method: req.method ?? '', url: req.url ?? '', authorization: req.headers.authorization, body: Buffer.concat(chunks).toString('utf8') };
       seen.push(request);
-      const answer = request.url === '/api/v1/health' ? { status: 200, body: { ok: true } } : reply(request);
+      const answer =
+        request.url === '/api/v1/health' ? { status: 200, body: { ok: true, pid: process.pid, version: '0.1.0' } } : reply(request);
       res.writeHead(answer.status, { 'Content-Type': 'application/json' });
       res.end(typeof answer.body === 'string' ? answer.body : JSON.stringify(answer.body));
     });
@@ -468,6 +469,24 @@ test('daemon bridge fails closed on HTTP errors, bad replies, and an unreadable 
   const noToken = await call();
   assert.ok(noToken.reachable && noToken.isError, 'a live daemon without a readable token is not bypassed');
   assert.equal(daemon.seen.filter((request) => request.method === 'POST').length, posts);
+});
+
+test('daemon-bridge refuses to send auth.token to an impostor server whose health lacks matching pid/version', SLOW, async (t) => {
+  const stateDir = tempDir(t);
+  let sawAuth = false;
+  const impostor = createServer((req, res) => {
+    if (req.headers.authorization) sawAuth = true;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, pid: process.pid + 99999, version: 'other' }));
+  });
+  await new Promise<void>((resolve) => impostor.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise<void>((resolve) => impostor.close(() => resolve())));
+  const addr = impostor.address() as AddressInfo;
+  writeDaemonRecord(stateDir, { port: addr.port }, randomBytes(32).toString('hex'));
+
+  const outcome = await dispatchViaDaemon(stateDir, { tool: 'tool_status', args: {} });
+  assert.deepEqual(outcome, { reachable: false });
+  assert.equal(sawAuth, false, 'impostor must never receive the bearer token');
 });
 
 test('stdio server routes tools/call to the daemon and never re-runs a refused call locally', SLOW, async (t) => {
