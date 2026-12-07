@@ -211,6 +211,22 @@ export function applySecurityHeaders(res: ServerResponse, options: { readonly no
   res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
 }
 
+/**
+ * Proof that this server's own page sent the request: `Origin` is exactly
+ * `http://<Host>` on loopback AND `Sec-Fetch-Site` is `same-origin`. Both are
+ * required. A browser sets both on a same-origin write and page script can
+ * forge neither, so a request with only one of them is not the dashboard.
+ */
+function statesOwnOrigin(req: IncomingMessage, expectedPort: number): boolean {
+  const host: unknown = req.headers.host;
+  const origin: unknown = req.headers.origin;
+  const fetchSite: unknown = req.headers['sec-fetch-site'];
+  if (typeof host !== 'string' || typeof origin !== 'string' || typeof fetchSite !== 'string') return false;
+  if (!verifyHostHeader(host, expectedPort)) return false;
+  if (origin.toLowerCase() !== `http://${host.toLowerCase()}`) return false;
+  return fetchSite.toLowerCase() === 'same-origin';
+}
+
 function reject(status: number, error: string): LoopbackGuardResult {
   return { ok: false, status, error };
 }
@@ -223,6 +239,10 @@ function reject(status: number, error: string): LoopbackGuardResult {
  * credential. Writes (POST, PUT, PATCH, DELETE) always need the bearer API
  * token or the UI's CSRF header. Reads need one only when
  * `requireAuthForApi` is set.
+ *
+ * A bearer write needs no browser headers (the CLI and the stdio bridge send
+ * none), but any it does send must still be same-origin. A CSRF write needs
+ * both `Origin: http://<Host>` and `Sec-Fetch-Site: same-origin`.
  */
 export function guardLoopbackRequest(
   req: IncomingMessage,
@@ -255,9 +275,11 @@ export function guardLoopbackRequest(
     const csrfHeader = req.headers[CSRF_HEADER_NAME];
     if (csrfHeader !== undefined) {
       if (!verifyCsrfToken(csrfHeader, opts.csrfToken)) return reject(403, 'Invalid CSRF token');
-      // The CSRF path is for the browser UI, and a browser states where a write came from.
-      const statesSameOrigin = req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined;
-      if (isWrite && !statesSameOrigin) return reject(403, 'Same-origin evidence is required with the CSRF token');
+      // The CSRF path is for the browser UI only. A write on it must carry both
+      // same-origin statements; one of them alone, or `Sec-Fetch-Site: none`, is refused.
+      if (isWrite && !statesOwnOrigin(req, opts.port)) {
+        return reject(403, 'A CSRF write needs a matching Origin and Sec-Fetch-Site: same-origin');
+      }
       return { ok: true, authKind: 'ui-same-origin' };
     }
 
