@@ -287,7 +287,7 @@ test('auto-allow-guarded allows non-guard tools in a live session and still deni
   assert.equal((await client.callTool('tool_request', { packId: 'fake', reason: 'test' })).payload['granted'], true);
 
   // Hard guards deny before any adapter runs.
-  const privateApp = await client.callTool('tool_call', { toolId: 'desktop.click', args: { x: 10, y: 10, windowTitle: '1Password 8' } });
+  const privateApp = await client.callTool('tool_call', { toolId: 'desktop.click', args: { x: -32000, y: -32000, windowTitle: '1Password 8' } });
   assert.equal(privateApp.payload['denyCode'], 'HARD_GUARD');
   const secretPath = await client.callTool('tool_call', { toolId: 'ocr.extract', args: { imagePath: join(stateDir, 'project', '.env') } });
   assert.equal(secretPath.payload['denyCode'], 'HARD_GUARD');
@@ -684,6 +684,12 @@ test('install-t3 --home links skills, merges MCP JSON, is idempotent, and leaves
   assert.equal(third.hubCopy.status, 'copied');
   assert.equal(statusOf(third.skillLinks, join('.claude', 'skills', 't3-tool-gateway')), 'relinked');
   assert.match(readlinkSync(claudeLink), /\.t3-agent-hub[\\/]skills[\\/]t3-tool-gateway[\\/]?$/);
+  assert.equal(runInstaller(home).summary().hubCopy.status, 'unchanged');
+  // A hub copy with CRLF endings and a stale edit is still recognised as ours and refreshed.
+  const hubSkill = join(home, '.t3-agent-hub', 'skills', 't3-tool-gateway', 'SKILL.md');
+  writeFileSync(hubSkill, `${readFileSync(hubSkill, 'utf8').replace(/\r?\n/g, '\r\n')}stale edit\r\n`);
+  assert.equal(runInstaller(home).summary().hubCopy.status, 'updated');
+  assert.ok(readFileSync(hubSkill).equals(readFileSync(join(REPO_ROOT, 'skills', 't3-tool-gateway', 'SKILL.md'))));
 
   // The registered command really starts the gateway (pointed at a throwaway state dir).
   const entry = claude.mcpServers['t3-tool-gateway'];
