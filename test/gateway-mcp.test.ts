@@ -7,7 +7,8 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import test from 'node:test';
+import { after, before, test } from 'node:test';
+import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { BUILTIN_TOOL_DESCRIPTORS, GATEWAY_MCP_TOOLS, GATEWAY_VERSION, MCP_PROTOCOL_VERSION, unsafePackId } from '../src/contracts/index.ts';
 import type { ExternalMcpServerConfig, ExternalMcpTransport } from '../src/contracts/index.ts';
@@ -26,10 +27,29 @@ const INSTALLER = join(REPO_ROOT, 'scripts', 'install-t3.mjs');
 const GATEWAY_TOOL_NAMES = ['tool_search', 'tool_describe', 'tool_call', 'tool_request', 'tool_status'];
 const SLOW = { timeout: 120_000 };
 
+// Isolate from any ambient T3 Code session so tests never read the host's real ~/.t3 or thread ID.
+let isolatedT3Home = '';
+const savedT3Env: Record<string, string | undefined> = {};
+before(() => {
+  isolatedT3Home = realpathSync(mkdtempSync(join(tmpdir(), 't3gw-empty-t3-')));
+  for (const key of ['T3CODE_HOME', 'T3CODE_THREAD_ID', 'T3_THREAD_ID']) {
+    savedT3Env[key] = process.env[key];
+    delete process.env[key];
+  }
+  process.env['T3CODE_HOME'] = isolatedT3Home;
+});
+after(() => {
+  for (const [key, value] of Object.entries(savedT3Env)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  if (isolatedT3Home) rmSync(isolatedT3Home, { recursive: true, force: true });
+});
+
 type Json = Record<string, any>;
 
 /** realpath: safe-fs refuses symlinked ancestors such as macOS /var. */
-function tempDir(t: test.TestContext, prefix = 't3gw-mcp-'): string {
+function tempDir(t: TestContext, prefix = 't3gw-mcp-'): string {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
@@ -142,7 +162,7 @@ class McpTestClient {
   }
 }
 
-function openClient(t: test.TestContext, format: FrameFormat, options: ClientOptions): McpTestClient {
+function openClient(t: TestContext, format: FrameFormat, options: ClientOptions): McpTestClient {
   const client = new McpTestClient(format, options);
   t.after(() => client.close());
   return client;
@@ -383,7 +403,7 @@ interface MockReply {
   readonly body: unknown;
 }
 
-async function startMockDaemon(t: test.TestContext, reply: (request: SeenRequest) => MockReply): Promise<{ port: number; seen: SeenRequest[] }> {
+async function startMockDaemon(t: TestContext, reply: (request: SeenRequest) => MockReply): Promise<{ port: number; seen: SeenRequest[] }> {
   const seen: SeenRequest[] = [];
   const server = createServer((req, res) => {
     const chunks: Buffer[] = [];

@@ -4,7 +4,8 @@ import { request as httpRequest } from 'node:http';
 import type { IncomingHttpHeaders } from 'node:http';
 import { hostname, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import test from 'node:test';
+import { after, before, test } from 'node:test';
+import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Script } from 'node:vm';
 import { startGatewayAppServer } from '../src/app/index.ts';
@@ -21,6 +22,25 @@ const ICON_ASSET = join(dirname(fileURLToPath(import.meta.url)), '..', 'assets',
 const FAKE_PACK = 'fakemcp';
 const FAKE_TOOL = `${FAKE_PACK}.whoami`;
 
+// Keep tests hermetic when run inside a live T3 Code session (never read the host's real ~/.t3).
+let isolatedT3Home = '';
+const savedT3Env: Record<string, string | undefined> = {};
+before(() => {
+  isolatedT3Home = realpathSync(mkdtempSync(join(tmpdir(), 't3-gw-empty-t3-')));
+  for (const key of ['T3CODE_HOME', 'T3CODE_THREAD_ID', 'T3_THREAD_ID']) {
+    savedT3Env[key] = process.env[key];
+    delete process.env[key];
+  }
+  process.env['T3CODE_HOME'] = isolatedT3Home;
+});
+after(() => {
+  for (const [key, value] of Object.entries(savedT3Env)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  if (isolatedT3Home) rmSync(isolatedT3Home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
+
 type Auth = 'none' | 'bearer' | 'csrf';
 
 interface Reply {
@@ -36,13 +56,13 @@ interface CallOptions {
   readonly headers?: Record<string, string>;
 }
 
-function realTempDir(t: test.TestContext): string {
+function realTempDir(t: TestContext): string {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 't3-gw-app-')));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   return dir;
 }
 
-async function boot(t: test.TestContext, stateDir = realTempDir(t)): Promise<GatewayAppHandle> {
+async function boot(t: TestContext, stateDir = realTempDir(t)): Promise<GatewayAppHandle> {
   const handle = await startGatewayAppServer({ stateDir, port: 0 });
   t.after(() => handle.close());
   return handle;
@@ -151,7 +171,7 @@ async function waitForPending(handle: GatewayAppHandle, toolId: string): Promise
 }
 
 /** A daemon whose engine reads T3 Code's state from the fixture home instead of the real `~/.t3`. */
-async function bootWithT3Home(t: test.TestContext, t3: T3HomeFixture): Promise<GatewayAppHandle> {
+async function bootWithT3Home(t: TestContext, t3: T3HomeFixture): Promise<GatewayAppHandle> {
   const engine = new GatewayEngine({ stateDir: realTempDir(t), interactiveApprovals: true, t3ContextResolver: t3.resolver });
   const handle = await startGatewayAppServer({ engine, port: 0 });
   t.after(async () => {

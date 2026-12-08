@@ -56,7 +56,7 @@ const DB_BUSY_TIMEOUT_MS = 200;
 const IS_WINDOWS = process.platform === 'win32';
 
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f-\u009f]/g;
-const INVISIBLE_CHARS_RE = /[­؜​-‏‪-‮⁠-⁩﻿]/g;
+const INVISIBLE_CHARS_RE = /[\u00AD\u061C\u200B-\u200F\u202A-\u202E\u2060-\u2069\uFEFF]/g;
 
 /** Strip, redact, then cap: capping last keeps a cut token from slipping under a pattern's minimum length. */
 function sanitizeField(value: unknown): string | undefined {
