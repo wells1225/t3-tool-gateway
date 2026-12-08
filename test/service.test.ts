@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
-import { createServer, type Server } from 'node:http';
+import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -384,55 +384,96 @@ describe('install and uninstall converge', () => {
 });
 
 describe('with a live daemon', () => {
-  async function startFakeDaemon(stateDir: string): Promise<{ readonly server: Server; readonly port: number }> {
+  interface FakeDaemon {
+    readonly pid: number;
+    readonly port: number;
+    stop(): void;
+  }
+
+  /** A loopback health endpoint vouching for `pid`, recorded in the state dir like the real daemon does. */
+  async function startFakeDaemon(stateDir: string, pid?: number): Promise<FakeDaemon> {
+    const child = pid === undefined ? spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' }) : null;
+    const daemonPid = pid ?? (child!.pid as number);
     const server = createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify(req.url === '/api/v1/health' ? { ok: true, pid: process.pid, version: '0.1.0' } : {}));
+      res.end(JSON.stringify(req.url === '/api/v1/health' ? { ok: true, pid: daemonPid, version: '0.1.0' } : {}));
     });
     await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
     const port = (server.address() as AddressInfo).port;
     mkdirSync(join(stateDir, 'run'), { recursive: true });
     writeFileSync(
       join(stateDir, 'run', 'daemon.json'),
-      JSON.stringify({ pid: process.pid, host: '127.0.0.1', port, startedAt: new Date().toISOString(), version: '0.1.0' }),
+      JSON.stringify({ pid: daemonPid, host: '127.0.0.1', port, startedAt: new Date().toISOString(), version: '0.1.0' }),
     );
-    return { server, port };
+    return {
+      pid: daemonPid,
+      port,
+      stop: () => {
+        server.close();
+        child?.kill();
+      },
+    };
   }
 
   test('status reports the running daemon and its port', async () => {
     const root = tempRoot();
-    const { server, port } = await startFakeDaemon(configFor('linux', root).stateDir);
+    const daemon = await startFakeDaemon(configFor('linux', root).stateDir);
     try {
       const status = await getGatewayServiceStatus(opsFor('linux', root, recordingRunner().runner));
       assert.equal(status.daemonRunning, true);
-      assert.equal(status.daemonPort, port);
+      assert.equal(status.daemonPort, daemon.port);
     } finally {
-      server.close();
+      daemon.stop();
     }
   });
 
-  test('Windows install and uninstall stop the health-verified daemon after ending the task', async () => {
+  test('Windows reinstall and uninstall stop the health-verified service daemon after ending the task', async () => {
     const root = tempRoot();
-    const { server } = await startFakeDaemon(configFor('win32', root).stateDir);
-    const kill = ['taskkill.exe', '/PID', String(process.pid), '/T', '/F'];
+    const daemon = await startFakeDaemon(configFor('win32', root).stateDir);
+    const kill = ['taskkill.exe', '/PID', String(daemon.pid), '/T', '/F'];
+    const end = ['schtasks.exe', '/End', '/TN', 'T3ToolGateway'];
     try {
-      const dry = await installGatewayService(opsFor('win32', root, recordingRunner().runner, { dryRun: true }));
-      assert.deepEqual(flat(dry.commands)[1], kill);
+      const notInstalled = recordingRunner();
+      await uninstallGatewayService(opsFor('win32', root, notInstalled.runner));
+      assert.ok(notInstalled.calls.every((call) => call[0] !== 'taskkill.exe'), 'a hand-started daemon survives when no service is installed');
 
-      const install = recordingRunner();
-      await installGatewayService(opsFor('win32', root, install.runner));
-      assert.deepEqual(install.calls.map((call) => call[1]), ['/End', '/PID', '/Create', '/Run']);
-      assert.deepEqual(install.calls[1], kill);
+      const first = recordingRunner();
+      await installGatewayService(opsFor('win32', root, first.runner));
+      assert.ok(first.calls.every((call) => call[0] !== 'taskkill.exe'), 'nothing to stop before the launcher exists');
+
+      const dry = await installGatewayService(opsFor('win32', root, recordingRunner().runner, { dryRun: true }));
+      assert.deepEqual(flat(dry.commands).slice(0, 2), [end, kill]);
+
+      const reinstall = recordingRunner();
+      await installGatewayService(opsFor('win32', root, reinstall.runner));
+      assert.deepEqual(reinstall.calls.map((call) => call[1]), ['/End', '/PID', '/Create', '/Run']);
+      assert.deepEqual(reinstall.calls[1], kill);
 
       const uninstall = recordingRunner();
       await uninstallGatewayService(opsFor('win32', root, uninstall.runner));
-      assert.deepEqual(uninstall.calls, [['schtasks.exe', '/End', '/TN', 'T3ToolGateway'], kill, ['schtasks.exe', '/Delete', '/TN', 'T3ToolGateway', '/F']]);
+      assert.deepEqual(uninstall.calls, [end, kill, ['schtasks.exe', '/Delete', '/TN', 'T3ToolGateway', '/F']]);
 
       const linux = recordingRunner();
+      await installGatewayService(opsFor('linux', root, linux.runner, { stateDir: configFor('win32', root).stateDir }));
       await uninstallGatewayService(opsFor('linux', root, linux.runner, { stateDir: configFor('win32', root).stateDir }));
       assert.ok(linux.calls.every((call) => call[0] !== 'taskkill.exe'), 'systemd stops its own daemon');
     } finally {
-      server.close();
+      daemon.stop();
+    }
+  });
+
+  test('Windows refuses to stop a daemon that is the calling process', async () => {
+    const root = tempRoot();
+    const { runner, calls } = recordingRunner();
+    await installGatewayService(opsFor('win32', root, runner));
+    const daemon = await startFakeDaemon(configFor('win32', root).stateDir, process.pid);
+    try {
+      calls.length = 0;
+      await assert.rejects(installGatewayService(opsFor('win32', root, runner)), /this process/);
+      await assert.rejects(uninstallGatewayService(opsFor('win32', root, runner)), /this process/);
+      assert.equal(calls.length, 0);
+    } finally {
+      daemon.stop();
     }
   });
 });
