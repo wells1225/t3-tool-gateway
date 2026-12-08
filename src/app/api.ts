@@ -13,7 +13,7 @@ import {
 } from '../contracts/index.ts';
 import type { ApprovalRequestId, LeaseId, PackId, ToolCategory, ToolId } from '../contracts/index.ts';
 import type { GatewayEngine, GatewayEvent } from '../gateway/engine.ts';
-import { dispatchGatewayMcpTool } from '../mcp/server.ts';
+import { dispatchGatewayMcpTool, parseT3ThreadId } from '../mcp/server.ts';
 import type { GatewayDispatchResult } from '../mcp/server.ts';
 import {
   applySecurityHeaders,
@@ -178,9 +178,11 @@ async function dispatchMcpTool(
   const args = optionalArgs(body, 'args');
   const clientSessionId = optionalString(body, 'clientSessionId');
   const projectPath = optionalString(body, 'projectPath');
+  const threadId = parseT3ThreadId(optionalString(body, 'threadId'));
   return dispatchGatewayMcpTool(engine, tool as string, args, {
     ...(clientSessionId !== undefined ? { clientSessionId } : {}),
     ...(projectPath !== undefined ? { projectPath } : {}),
+    ...(threadId !== undefined ? { threadId } : {}),
     signal,
   });
 }

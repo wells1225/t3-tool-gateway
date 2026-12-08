@@ -20,6 +20,7 @@ import type {
   ApprovalMode,
   ApprovalRecord,
   ApprovalRequestId,
+  ApprovalSummaryArgs,
   AuditEvent,
   ExternalMcpServerConfig,
   GatewayStatusSnapshot,
@@ -45,8 +46,8 @@ import {
   parseExternalServerConfig,
 } from '../catalog/index.ts';
 import type { ExternalPresetInfo } from '../catalog/index.ts';
-import { AuditLog, LazyMcpSupervisor, guardToolOutput } from '../runtime/index.ts';
-import type { SupervisorEvent } from '../runtime/index.ts';
+import { AuditLog, LazyMcpSupervisor, createT3ContextResolver, guardToolOutput } from '../runtime/index.ts';
+import type { SupervisorEvent, T3ContextResolver } from '../runtime/index.ts';
 import {
   ApprovalGate,
   defaultPolicyConfig,
@@ -78,6 +79,8 @@ export interface GatewayEngineOptions {
   readonly interactiveApprovals?: boolean;
   readonly supervisor?: LazyMcpSupervisor;
   readonly adapters?: BuiltinAdapterRegistry;
+  /** Names the T3 Code thread and project on approval cards. Defaults to reading `T3CODE_HOME` or `~/.t3`. */
+  readonly t3ContextResolver?: T3ContextResolver;
 }
 
 export interface ToolSearchInput {
@@ -93,6 +96,7 @@ export interface ToolCallInput {
   readonly reason?: string;
   readonly timeoutMs?: number;
   readonly projectPath?: string;
+  readonly threadId?: string;
   readonly clientSessionId?: string;
   readonly signal?: AbortSignal;
 }
@@ -117,6 +121,8 @@ export interface PackRequestInput {
   readonly packId: string;
   readonly reason: string;
   readonly durationMinutes?: number;
+  readonly projectPath?: string;
+  readonly threadId?: string;
   readonly clientSessionId?: string;
   readonly signal?: AbortSignal;
 }
@@ -175,6 +181,7 @@ export class GatewayEngine {
 
   #policy: PolicyConfig;
   #gatewayPort: number | undefined;
+  readonly #t3Context: T3ContextResolver;
   readonly #listeners = new Set<(event: GatewayEvent) => void>();
 
   constructor(options: GatewayEngineOptions = {}) {
@@ -228,6 +235,7 @@ export class GatewayEngine {
       });
 
     this.adapters = options.adapters ?? new BuiltinAdapterRegistry();
+    this.#t3Context = options.t3ContextResolver ?? createT3ContextResolver();
   }
 
   subscribe(listener: (event: GatewayEvent) => void): () => void {
@@ -250,6 +258,15 @@ export class GatewayEngine {
 
   #gatewayPortOpt(): { readonly gatewayPort?: number } {
     return this.#gatewayPort !== undefined ? { gatewayPort: this.#gatewayPort } : {};
+  }
+
+  /** Who is asking, for the approval card. Read only on the path that shows a card. */
+  #t3ContextOpt(input: { readonly threadId?: string; readonly projectPath?: string }): Pick<ApprovalSummaryArgs, 't3Context'> {
+    const t3Context = this.#t3Context.resolveT3ApprovalContext({
+      ...(input.threadId ? { threadId: input.threadId } : {}),
+      ...(input.projectPath ? { projectPath: input.projectPath } : {}),
+    });
+    return t3Context !== undefined ? { t3Context } : {};
   }
 
   async #awaitApproval(record: ApprovalRecord, promise: Promise<ApprovalRecord>, signal: AbortSignal | undefined): Promise<ApprovalRecord> {
@@ -468,7 +485,7 @@ export class GatewayEngine {
         };
       }
 
-      const summaryArgs = summarizeRedactedArgs(tool.id, args);
+      const summaryArgs: ApprovalSummaryArgs = { ...summarizeRedactedArgs(tool.id, args), ...this.#t3ContextOpt(input) };
       const { record, promise } = this.approvalGate.createRequest({
         toolId: tool.id,
         packId: tool.packId,
@@ -702,7 +719,11 @@ export class GatewayEngine {
       packId,
       risk: highestRisk,
       reason: `Pack lease (${Math.round(durationMs / 60_000)}m): ${input.reason}`,
-      summaryArgs: { keys: ['packId', 'durationMinutes'], preview: redactSecrets(input.reason).text.slice(0, 120) },
+      summaryArgs: {
+        keys: ['packId', 'durationMinutes'],
+        preview: redactSecrets(input.reason).text.slice(0, 120),
+        ...this.#t3ContextOpt(input),
+      },
       clientSessionId: input.clientSessionId ?? 'mcp',
       timeoutMs: effectivePolicy.approvalTimeoutMs,
     });
@@ -769,6 +790,7 @@ export class GatewayEngine {
       activeLeases: this.approvalGate.listActiveLeases(),
       pendingApprovalsCount: this.approvalGate.listPending().length,
       capabilities,
+      t3Runtime: this.#t3Context.readT3RuntimeSummary(),
     };
   }
 
