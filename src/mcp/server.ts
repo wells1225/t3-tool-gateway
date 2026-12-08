@@ -45,7 +45,23 @@ const GATEWAY_TOOL_NAMES: ReadonlySet<string> = new Set(GATEWAY_MCP_TOOLS.map((t
 export interface GatewayDispatchContext {
   readonly clientSessionId?: string;
   readonly projectPath?: string;
+  /** The T3 Code thread that made the call, for the approval card. */
+  readonly threadId?: string;
   readonly signal?: AbortSignal;
+}
+
+const MAX_THREAD_ID_CHARS = 256;
+
+/** A trimmed, non-empty T3 Code thread id of at most 256 chars, else undefined. */
+export function parseT3ThreadId(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && trimmed.length <= MAX_THREAD_ID_CHARS ? trimmed : undefined;
+}
+
+/** The thread id T3 Code gives the processes it starts: `T3CODE_THREAD_ID`, then `T3_THREAD_ID`. */
+export function threadIdFromEnv(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  return parseT3ThreadId(env['T3CODE_THREAD_ID']) ?? parseT3ThreadId(env['T3_THREAD_ID']);
 }
 
 export interface GatewayDispatchResult {
@@ -123,6 +139,7 @@ export async function dispatchGatewayMcpTool(
           ...(reason !== undefined ? { reason } : {}),
           ...(timeoutMs !== undefined ? { timeoutMs } : {}),
           ...(context.projectPath !== undefined ? { projectPath: context.projectPath } : {}),
+          ...(context.threadId !== undefined ? { threadId: context.threadId } : {}),
           ...(context.clientSessionId !== undefined ? { clientSessionId: context.clientSessionId } : {}),
           ...(context.signal !== undefined ? { signal: context.signal } : {}),
         });
@@ -137,6 +154,8 @@ export async function dispatchGatewayMcpTool(
           packId,
           reason,
           ...(durationMinutes !== undefined ? { durationMinutes } : {}),
+          ...(context.projectPath !== undefined ? { projectPath: context.projectPath } : {}),
+          ...(context.threadId !== undefined ? { threadId: context.threadId } : {}),
           ...(context.clientSessionId !== undefined ? { clientSessionId: context.clientSessionId } : {}),
           ...(context.signal !== undefined ? { signal: context.signal } : {}),
         });
@@ -162,6 +181,8 @@ export interface McpStdioServerOptions {
   /** Default true. False never contacts a daemon and always uses the embedded engine. */
   readonly preferDaemon?: boolean;
   readonly projectPath?: string;
+  /** Defaults to `T3CODE_THREAD_ID`, then `T3_THREAD_ID`, from this process's environment. */
+  readonly threadId?: string;
 }
 
 interface EmbeddedEngine {
@@ -180,6 +201,7 @@ export class McpStdioServer {
   readonly #output: NodeJS.WritableStream;
   readonly #preferDaemon: boolean;
   readonly #projectPath: string | undefined;
+  readonly #threadId: string | undefined;
   readonly #decoder = new McpFrameDecoder();
   readonly #inflight = new Set<Promise<void>>();
   readonly #abort = new AbortController();
@@ -196,6 +218,7 @@ export class McpStdioServer {
     this.#output = options.output ?? process.stdout;
     this.#preferDaemon = options.preferDaemon !== false;
     this.#projectPath = options.projectPath;
+    this.#threadId = options.threadId !== undefined ? parseT3ThreadId(options.threadId) : threadIdFromEnv();
     let resolveClosed: () => void = () => undefined;
     this.closed = new Promise<void>((resolve) => {
       resolveClosed = resolve;
@@ -310,6 +333,7 @@ export class McpStdioServer {
     const context: GatewayDispatchContext = {
       clientSessionId: this.#clientSessionId,
       ...(this.#projectPath !== undefined ? { projectPath: this.#projectPath } : {}),
+      ...(this.#threadId !== undefined ? { threadId: this.#threadId } : {}),
     };
     if (this.#preferDaemon) {
       const viaDaemon = await dispatchViaDaemon(this.stateDir, { tool: name, args, ...context }, undefined, { signal: this.#abort.signal });

@@ -238,12 +238,28 @@ export interface PackLease {
   readonly reason: string;
 }
 
+/** The T3 Code thread and project behind a request; every field is sanitized and capped. */
+export interface T3ApprovalContext {
+  readonly threadId?: string;
+  readonly threadTitle?: string;
+  readonly projectTitle?: string;
+  readonly branch?: string;
+}
+
+export interface T3RuntimeSummary {
+  readonly detected: boolean;
+  readonly running: boolean;
+  readonly serverVersion?: string;
+  readonly origin?: string;
+}
+
 export interface ApprovalSummaryArgs {
   readonly keys: readonly string[];
   readonly targetApp?: string;
   readonly targetWindow?: string;
   readonly targetPath?: string;
   readonly preview?: string;
+  readonly t3Context?: T3ApprovalContext;
 }
 
 export type ApprovalRecord =
@@ -402,4 +418,5 @@ export interface GatewayStatusSnapshot {
   readonly activeLeases: readonly PackLease[];
   readonly pendingApprovalsCount: number;
   readonly capabilities: readonly BackendHealthItem[];
+  readonly t3Runtime?: T3RuntimeSummary;
 }

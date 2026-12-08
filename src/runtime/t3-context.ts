@@ -19,22 +19,11 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import type { T3ApprovalContext, T3RuntimeSummary } from '../contracts/types.ts';
 import { assertNoSymlinkPath, safeReadFile } from '../security/safe-fs.ts';
 import { redactSecrets } from '../security/secret-redactor.ts';
 
-export interface T3ApprovalContext {
-  readonly threadId?: string;
-  readonly threadTitle?: string;
-  readonly projectTitle?: string;
-  readonly branch?: string;
-}
-
-export interface T3RuntimeSummary {
-  readonly detected: boolean;
-  readonly running: boolean;
-  readonly serverVersion?: string;
-  readonly origin?: string;
-}
+export type { T3ApprovalContext, T3RuntimeSummary } from '../contracts/types.ts';
 
 export interface T3ContextResolverOptions {
   /** Defaults to `T3CODE_HOME`, then `~/.t3`. */

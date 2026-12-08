@@ -5,7 +5,7 @@
  *   <stateDir>/run/daemon.json   DaemonRuntimeInfo; `host` must be 127.0.0.1
  *   <stateDir>/auth.token        64 hex chars, sent only as `Authorization: Bearer` on POSTs
  *   GET  /api/v1/health          any HTTP answer means a daemon owns the port
- *   POST /api/v1/mcp-dispatch    body { tool, args, clientSessionId?, projectPath? },
+ *   POST /api/v1/mcp-dispatch    body { tool, args, clientSessionId?, projectPath?, threadId? },
  *                                2xx body is dispatchGatewayMcpTool's { ok, result, isError }
  *   POST /api/v1/emergency-stop  body { reason }
  *
@@ -36,6 +36,7 @@ export interface DaemonDispatchRequest {
   readonly args: Readonly<Record<string, unknown>>;
   readonly clientSessionId?: string;
   readonly projectPath?: string;
+  readonly threadId?: string;
 }
 
 export type DaemonDispatchOutcome =
@@ -347,6 +348,7 @@ export async function dispatchViaDaemon(
     args: request.args,
     ...(request.clientSessionId !== undefined ? { clientSessionId: request.clientSessionId } : {}),
     ...(request.projectPath !== undefined ? { projectPath: request.projectPath } : {}),
+    ...(request.threadId !== undefined ? { threadId: request.threadId } : {}),
   };
   const posted = await postToDaemon(stateDir, '/api/v1/mcp-dispatch', payload, effectiveTimeout, options.signal);
   if (posted.kind === 'unreachable') return { reachable: false };

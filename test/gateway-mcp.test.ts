@@ -13,9 +13,11 @@ import { BUILTIN_TOOL_DESCRIPTORS, GATEWAY_MCP_TOOLS, GATEWAY_VERSION, MCP_PROTO
 import type { ExternalMcpServerConfig, ExternalMcpTransport } from '../src/contracts/index.ts';
 import { GatewayEngine } from '../src/gateway/index.ts';
 import { McpFrameDecoder } from '../src/runtime/index.ts';
-import { McpStdioServer, dispatchViaDaemon } from '../src/mcp/index.ts';
+import { McpStdioServer, dispatchViaDaemon, parseT3ThreadId, threadIdFromEnv } from '../src/mcp/index.ts';
 import type { FrameFormat } from '../src/mcp/index.ts';
+import { startGatewayAppServer } from '../src/app/index.ts';
 import { runCli } from '../src/cli.ts';
+import { T3_EXPECTED_CONTEXT, T3_THREAD_ID, createT3Home } from './fixtures/t3-home.ts';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const FIXTURE = join(REPO_ROOT, 'test', 'fixtures', 'fake-mcp-server.mjs');
@@ -58,6 +60,12 @@ async function registerFake(stateDir: string, server: ExternalMcpServerConfig): 
   }
 }
 
+interface ClientOptions {
+  readonly stateDir: string;
+  readonly preferDaemon?: boolean;
+  readonly threadId?: string;
+}
+
 class McpTestClient {
   readonly input = new PassThrough();
   readonly output = new PassThrough();
@@ -69,9 +77,15 @@ class McpTestClient {
   #nextId = 1;
   readonly format: FrameFormat;
 
-  constructor(format: FrameFormat, options: { readonly stateDir: string; readonly preferDaemon?: boolean }) {
+  constructor(format: FrameFormat, options: ClientOptions) {
     this.format = format;
-    this.server = new McpStdioServer({ input: this.input, output: this.output, stateDir: options.stateDir, preferDaemon: options.preferDaemon ?? false });
+    this.server = new McpStdioServer({
+      input: this.input,
+      output: this.output,
+      stateDir: options.stateDir,
+      preferDaemon: options.preferDaemon ?? false,
+      ...(options.threadId !== undefined ? { threadId: options.threadId } : {}),
+    });
     this.output.on('data', (chunk: Buffer) => {
       this.#rawChunks.push(chunk);
       for (const message of this.#decoder.push(chunk) as Json[]) {
@@ -128,7 +142,7 @@ class McpTestClient {
   }
 }
 
-function openClient(t: test.TestContext, format: FrameFormat, options: { readonly stateDir: string; readonly preferDaemon?: boolean }): McpTestClient {
+function openClient(t: test.TestContext, format: FrameFormat, options: ClientOptions): McpTestClient {
   const client = new McpTestClient(format, options);
   t.after(() => client.close());
   return client;
@@ -509,6 +523,67 @@ test('stdio server routes tools/call to the daemon and never re-runs a refused c
   assert.equal(refused.isError, true);
   assert.match(refused.text, /HTTP 401/);
   assert.equal(existsSync(join(stateDir, 'artifacts')), false, 'no embedded engine was started');
+});
+
+test('T3 thread ids are trimmed, capped at 256 characters, and fall back from T3CODE_THREAD_ID to T3_THREAD_ID', () => {
+  assert.equal(parseT3ThreadId('  thread-1  '), 'thread-1');
+  assert.equal(parseT3ThreadId('   '), undefined);
+  assert.equal(parseT3ThreadId(42), undefined);
+  assert.equal(parseT3ThreadId('x'.repeat(256)), 'x'.repeat(256));
+  assert.equal(parseT3ThreadId('x'.repeat(257)), undefined);
+  assert.equal(threadIdFromEnv({ T3CODE_THREAD_ID: 'primary', T3_THREAD_ID: 'fallback' }), 'primary');
+  assert.equal(threadIdFromEnv({ T3CODE_THREAD_ID: ' ', T3_THREAD_ID: 'fallback' }), 'fallback');
+  assert.equal(threadIdFromEnv({}), undefined);
+});
+
+test('stdio server tags gated daemon calls with its T3 Code thread from the option or the environment', SLOW, async (t) => {
+  const stateDir = tempDir(t);
+  await registerFake(stateDir, fakeServer('fake'));
+  const t3 = createT3Home(t);
+  const engine = new GatewayEngine({ stateDir, interactiveApprovals: true, t3ContextResolver: t3.resolver });
+  const daemon = await startGatewayAppServer({ engine, port: 0 });
+  t.after(async () => {
+    await daemon.close();
+    await engine.dispose();
+  });
+  const saved = { T3CODE_THREAD_ID: process.env['T3CODE_THREAD_ID'], T3_THREAD_ID: process.env['T3_THREAD_ID'] };
+  t.after(() => {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  /** Open a client, make one gated call through the live daemon, deny its card, and return the card's T3 context. */
+  const cardContext = async (threadId?: string): Promise<unknown> => {
+    const client = openClient(t, 'ndjson', { stateDir, preferDaemon: true, ...(threadId !== undefined ? { threadId } : {}) });
+    await client.initialize();
+    const reply = client.callTool('tool_call', { toolId: 'fake.browser_click', args: {}, reason: 'test' });
+    let card = engine.listPendingApprovals()[0];
+    for (let tries = 0; card === undefined && tries < 200; tries++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      card = engine.listPendingApprovals()[0];
+    }
+    assert.ok(card, 'the gated call reached the daemon as a pending approval');
+    assert.equal(engine.decideApproval(card.id, { action: 'deny', reason: 'test' }).ok, true);
+    assert.equal((await reply).payload['denyCode'], 'APPROVAL_DENIED');
+    await client.close();
+    return card.summaryArgs.t3Context;
+  };
+
+  // The constructor option wins over the environment.
+  process.env['T3CODE_THREAD_ID'] = 'thread-the-option-overrides';
+  delete process.env['T3_THREAD_ID'];
+  assert.deepEqual(await cardContext(T3_THREAD_ID), T3_EXPECTED_CONTEXT);
+
+  // Without the option, T3CODE_THREAD_ID is read (and trimmed) when the server is built.
+  process.env['T3CODE_THREAD_ID'] = `  ${T3_THREAD_ID}  `;
+  assert.deepEqual(await cardContext(), T3_EXPECTED_CONTEXT);
+
+  // T3_THREAD_ID is the fallback name.
+  delete process.env['T3CODE_THREAD_ID'];
+  process.env['T3_THREAD_ID'] = T3_THREAD_ID;
+  assert.deepEqual(await cardContext(), T3_EXPECTED_CONTEXT);
 });
 
 test('cli stop reaches the daemon and exits non-zero when it refuses', SLOW, async (t) => {

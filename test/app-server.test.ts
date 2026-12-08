@@ -10,8 +10,11 @@ import { Script } from 'node:vm';
 import { startGatewayAppServer } from '../src/app/index.ts';
 import { runCli } from '../src/cli.ts';
 import { unsafePackId } from '../src/contracts/index.ts';
+import { GatewayEngine } from '../src/gateway/engine.ts';
 import type { GatewayAppHandle } from '../src/gateway/engine.ts';
 import { dispatchViaDaemon } from '../src/mcp/index.ts';
+import { T3_EXPECTED_CONTEXT, T3_EXPECTED_RUNTIME, T3_THREAD_ID, createT3Home } from './fixtures/t3-home.ts';
+import type { T3HomeFixture } from './fixtures/t3-home.ts';
 
 const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-mcp-server.mjs');
 const FAKE_PACK = 'fakemcp';
@@ -132,11 +135,34 @@ async function warmFakeServer(handle: GatewayAppHandle): Promise<void> {
   await setMode(handle, before);
 }
 
-async function waitForPending(handle: GatewayAppHandle, toolId: string): Promise<{ id: string }> {
+interface PendingRecord {
+  readonly id: string;
+  readonly toolId: string;
+  readonly packId: string;
+  readonly summaryArgs: { readonly t3Context?: unknown };
+}
+
+async function waitForPending(handle: GatewayAppHandle, toolId: string): Promise<PendingRecord> {
   return waitFor(async () => {
     const reply = await call(handle, 'GET', '/api/v1/approvals');
-    return (reply.json.pending as { id: string; toolId: string }[]).find((p) => p.toolId === toolId);
+    return (reply.json.pending as PendingRecord[]).find((p) => p.toolId === toolId);
   }, `pending approval for ${toolId}`);
+}
+
+/** A daemon whose engine reads T3 Code's state from the fixture home instead of the real `~/.t3`. */
+async function bootWithT3Home(t: test.TestContext, t3: T3HomeFixture): Promise<GatewayAppHandle> {
+  const engine = new GatewayEngine({ stateDir: realTempDir(t), interactiveApprovals: true, t3ContextResolver: t3.resolver });
+  const handle = await startGatewayAppServer({ engine, port: 0 });
+  t.after(async () => {
+    await handle.close();
+    await engine.dispose();
+  });
+  return handle;
+}
+
+async function denyPending(handle: GatewayAppHandle, id: string): Promise<void> {
+  const reply = await call(handle, 'POST', `/api/v1/approvals/${id}/decide`, { auth: 'csrf', body: { action: 'deny', reason: 'test' } });
+  assert.equal(reply.status, 200, reply.text);
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -683,4 +709,56 @@ test('review hardening: CSRF blocks custom stdio, presets work, dashboard URLs a
     const list = (await call(handle, 'GET', '/api/v1/approvals')).json.pending as { id: string }[];
     return list.length === 0 ? true : undefined;
   }, 'pending approval cancelled on disconnect');
+});
+
+test('approval cards name the T3 Code thread, project, and branch, and status reports the T3 Code runtime', async (t) => {
+  const t3 = createT3Home(t);
+  const handle = await bootWithT3Home(t, t3);
+  await registerFakeServer(handle);
+  const gatedCall = (extra: Record<string, unknown>): Promise<Reply> =>
+    call(handle, 'POST', '/api/v1/mcp-dispatch', {
+      auth: 'bearer',
+      body: { tool: 'tool_call', args: { toolId: FAKE_TOOL, args: {} }, clientSessionId: 'test', ...extra },
+    });
+
+  // An explicit thread id is looked up in T3 Code's state database.
+  const byThread = gatedCall({ threadId: T3_THREAD_ID });
+  const threadCard = await waitForPending(handle, FAKE_TOOL);
+  assert.deepEqual(threadCard.summaryArgs.t3Context, T3_EXPECTED_CONTEXT);
+  await denyPending(handle, threadCard.id);
+  assert.equal((await byThread).json.result.denyCode, 'APPROVAL_DENIED');
+
+  // With no thread id, the project path finds the thread whose worktree holds it.
+  const byPath = gatedCall({ projectPath: join(t3.worktree, 'src') });
+  const pathCard = await waitForPending(handle, FAKE_TOOL);
+  assert.deepEqual(pathCard.summaryArgs.t3Context, T3_EXPECTED_CONTEXT);
+  await denyPending(handle, pathCard.id);
+  await byPath;
+
+  // Pack lease requests carry the same context.
+  const lease = call(handle, 'POST', '/api/v1/mcp-dispatch', {
+    auth: 'bearer',
+    body: { tool: 'tool_request', args: { packId: 'clipboard', reason: 'copy a result' }, threadId: T3_THREAD_ID },
+  });
+  const leaseCard = await waitFor(async () => {
+    const pending = (await call(handle, 'GET', '/api/v1/approvals')).json.pending as PendingRecord[];
+    return pending.find((record) => record.packId === 'clipboard');
+  }, 'pending clipboard pack lease');
+  assert.deepEqual(leaseCard.summaryArgs.t3Context, T3_EXPECTED_CONTEXT);
+  await denyPending(handle, leaseCard.id);
+  assert.equal((await lease).json.result.granted, false);
+
+  // Decided records keep the context, and a call with neither id nor path gets none.
+  const recent = (await call(handle, 'GET', '/api/v1/approvals')).json.recent as PendingRecord[];
+  assert.equal(recent.length, 3);
+  assert.ok(recent.every((record) => JSON.stringify(record.summaryArgs.t3Context) === JSON.stringify(T3_EXPECTED_CONTEXT)));
+  const anonymous = gatedCall({});
+  const anonymousCard = await waitForPending(handle, FAKE_TOOL);
+  assert.equal(anonymousCard.summaryArgs.t3Context, undefined);
+  await denyPending(handle, anonymousCard.id);
+  await anonymous;
+
+  const status = await call(handle, 'GET', '/api/v1/status?capabilities=0');
+  assert.equal(status.status, 200, status.text);
+  assert.deepEqual(status.json.t3Runtime, T3_EXPECTED_RUNTIME);
 });
