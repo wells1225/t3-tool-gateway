@@ -40,9 +40,10 @@ export function renderDashboardHtml(opts: DashboardRenderOptions): string {
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="gateway-csrf" content="${escapeHtml(opts.csrfToken)}">
 <title>T3 Tool Gateway</title>
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
 <style nonce="${nonce}">${DASHBOARD_CSS}</style>
 </head>
 <body>
@@ -51,6 +52,7 @@ export function renderDashboardHtml(opts: DashboardRenderOptions): string {
     <span class="dot" id="sse-dot" title="Live updates: connecting"></span>
     <h1>T3 Tool Gateway</h1>
     <span class="badge">v${escapeHtml(opts.version)}</span>
+    <span class="badge host-badge" id="host-chip" hidden></span>
   </div>
   <div class="switch-block">
     <button type="button" class="switch" id="approval-switch" role="switch" aria-checked="true">
