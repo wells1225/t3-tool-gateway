@@ -8,6 +8,7 @@ import { realpathSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import {
   APPROVAL_MODES,
+  DEFAULT_DAEMON_PORT,
   DEFAULT_MCP_IDLE_TTL_MS,
   MAX_SEARCH_LIMIT,
   RISK_ORDER,
@@ -15,16 +16,19 @@ import {
   isRiskTier,
   parsePackId,
 } from './contracts/index.ts';
-import type { ExternalMcpServerConfig, ExternalMcpTransport } from './contracts/index.ts';
+import type { ApprovalMode, ExternalMcpServerConfig, ExternalMcpTransport } from './contracts/index.ts';
 import { GatewayEngine } from './gateway/index.ts';
 import {
   TOOL_CATEGORIES,
   dispatchGatewayMcpTool,
   dispatchViaDaemon,
+  isDaemonRunning,
   isToolCategory,
+  readDaemonRuntimeInfo,
   requestDaemonApi,
   requestDaemonEmergencyStop,
   runStdioMcpServer,
+  threadIdFromEnv,
 } from './mcp/index.ts';
 import type { GatewayDispatchResult } from './mcp/index.ts';
 import { redactJsonValue, redactSecrets, resolveStateDir } from './security/index.ts';
@@ -67,14 +71,17 @@ const MODES = APPROVAL_MODES.join('|');
 
 const COMMANDS: Readonly<Record<string, CommandSpec>> = {
   mcp: spec('mcp [--standalone]                 stdio MCP server (--standalone never contacts the daemon)', [0, 0], { booleans: ['standalone'] }),
-  app: spec('app [--port <port>]                loopback approval UI and daemon', [0, 0], { values: ['port'] }),
+  app: spec('app [--port <port>] [--ensure]     loopback approval UI and daemon; attaches to a live one', [0, 0], {
+    values: ['port'],
+    booleans: ['ensure'],
+  }),
   search: spec('search <query> [--category <cat>] [--risk-max <risk>] [--limit <n>]', [1, Number.POSITIVE_INFINITY], {
     values: ['category', 'risk-max', 'limit'],
   }),
   describe: spec('describe <toolId>                  full input schema and approval hint', [1, 1]),
   call: spec('call <toolId> [--args <json>] [--reason <text>]', [1, 1], { values: ['args', 'reason'] }),
   status: spec('status                             health, approval mode, leases, capabilities', [0, 0]),
-  policy: spec(`policy [--approval-mode <${MODES}>]`, [0, 0], { values: ['approval-mode'] }),
+  policy: spec(`policy [--approval-mode <${MODES}> | --toggle]`, [0, 0], { values: ['approval-mode'], booleans: ['toggle'] }),
   pack: spec('pack <packId> --enable | --disable', [1, 1], { booleans: ['enable', 'disable'] }),
   presets: spec('presets                            curated external MCP servers and detection', [0, 0]),
   'mcp-add': spec(
@@ -87,6 +94,10 @@ const COMMANDS: Readonly<Record<string, CommandSpec>> = {
   'mcp-sync': spec('mcp-sync <packId>                  refresh the tool catalog of an external server', [1, 1]),
   'mcp-remove': spec('mcp-remove <packId>', [1, 1]),
   stop: spec('stop                               emergency stop on the running daemon', [0, 0]),
+  service: spec('service <install|uninstall|status> [--port <port>] [--node-bin <path>] [--dry-run]', [1, 1], {
+    values: ['port', 'node-bin'],
+    booleans: ['dry-run'],
+  }),
   help: spec('help', [0, 0]),
 };
 
@@ -98,7 +109,9 @@ function usageText(): string {
     ...lines,
     '',
     'State lives in --state-dir, else $T3_TOOL_GATEWAY_HOME, else ~/.t3-tool-gateway.',
-    'call, status and stop use a running daemon when one answers; other commands edit the state dir.',
+    'call, status, stop and policy use a running daemon when one answers; other commands edit the state dir.',
+    'app reports a daemon already serving that port (any port with --ensure) instead of starting another.',
+    'policy --toggle flips between risk-tiered and auto-allow-guarded, like the dashboard switch.',
     '',
   ].join('\n');
 }
@@ -193,7 +206,8 @@ function parseInteger(name: string, raw: string, min: number, max: number): numb
 }
 
 async function dispatchPreferDaemon(args: ParsedArgs, tool: string, toolArgs: Readonly<Record<string, unknown>>): Promise<GatewayDispatchResult> {
-  const context = { clientSessionId: 'cli', projectPath: process.cwd() };
+  const threadId = threadIdFromEnv();
+  const context = { clientSessionId: 'cli', projectPath: process.cwd(), ...(threadId !== undefined ? { threadId } : {}) };
   const viaDaemon = await dispatchViaDaemon(stateDirOf(args), { tool, args: toolArgs, ...context });
   if (viaDaemon.reachable) return viaDaemon;
   return withEngine(args, (engine) => dispatchGatewayMcpTool(engine, tool, toolArgs, context));
@@ -202,6 +216,69 @@ async function dispatchPreferDaemon(args: ParsedArgs, tool: string, toolArgs: Re
 function report(io: CliIo, outcome: GatewayDispatchResult): number {
   printJson(io, outcome.result);
   return outcome.isError ? 1 : 0;
+}
+
+/** Bracket an IPv6 host so the printed URL parses. */
+function urlHost(host: string): string {
+  return host.includes(':') ? `[${host}]` : host;
+}
+
+/** The dashboard switch's move: approvals on (risk-tiered) and off (auto-allow-guarded). Strict turns off. */
+function toggledMode(current: ApprovalMode): ApprovalMode {
+  return current === 'auto-allow-guarded' ? 'risk-tiered' : 'auto-allow-guarded';
+}
+
+const CORRUPT_POLICY_NOTE = 'The policy file is corrupt, so every call is denied. Pick a mode with --approval-mode to rewrite it.';
+
+async function togglePolicy(args: ParsedArgs, io: CliIo): Promise<number> {
+  const stateDir = stateDirOf(args);
+  const live = await requestDaemonApi(stateDir, 'GET', '/api/v1/policy');
+  if (!live.reachable) {
+    return withEngine(args, async (engine) => {
+      const policy = engine.getPolicy();
+      if (policy.corrupt === true) {
+        printJson(io, { ok: false, updated: false, error: CORRUPT_POLICY_NOTE });
+        return 1;
+      }
+      const updated = engine.setApprovalMode(toggledMode(policy.approvalMode));
+      printJson(io, { policyPath: engine.policyPath, approvalMode: updated.approvalMode, previousMode: policy.approvalMode, updated: true });
+      return 0;
+    });
+  }
+  if (!live.ok) {
+    printJson(io, { viaDaemon: true, ok: false, ...(live.status !== undefined ? { status: live.status } : {}), result: live.result });
+    return 1;
+  }
+  const policy = typeof live.result === 'object' && live.result !== null ? (live.result as Readonly<Record<string, unknown>>) : {};
+  if (policy['corrupt'] === true) {
+    printJson(io, { viaDaemon: true, ok: false, updated: false, error: CORRUPT_POLICY_NOTE });
+    return 1;
+  }
+  const current = policy['approvalMode'];
+  if (typeof current !== 'string' || !isApprovalMode(current)) {
+    printJson(io, { viaDaemon: true, ok: false, updated: false, error: 'The daemon did not report a valid approval mode.' });
+    return 1;
+  }
+  const next = toggledMode(current);
+  const set = await requestDaemonApi(stateDir, 'POST', '/api/v1/policy/approval-mode', { approvalMode: next });
+  if (!set.reachable || !set.ok) {
+    printJson(io, {
+      viaDaemon: true,
+      ok: false,
+      updated: false,
+      ...(set.reachable ? { ...(set.status !== undefined ? { status: set.status } : {}), result: set.result } : { error: 'The daemon stopped before the change was sent. Nothing was changed.' }),
+    });
+    return 1;
+  }
+  printJson(io, { approvalMode: next, previousMode: current, updated: true, viaDaemon: true });
+  return 0;
+}
+
+const SERVICE_ACTIONS = ['install', 'uninstall', 'status'] as const;
+type ServiceAction = (typeof SERVICE_ACTIONS)[number];
+
+function isServiceAction(value: string | undefined): value is ServiceAction {
+  return (SERVICE_ACTIONS as readonly (string | undefined)[]).includes(value);
 }
 
 function waitForSignal(): Promise<void> {
@@ -315,11 +392,18 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
   app: async (args, io) => {
     const rawPort = args.values.get('port');
     const port = rawPort === undefined ? undefined : parseInteger('port', rawPort, 0, 65_535);
+    const stateDir = stateDirOf(args);
+    // Port 0 asks for a fresh server on any free port, so only --ensure attaches to a live one then.
+    const requestedPort = port ?? DEFAULT_DAEMON_PORT;
+    const live = readDaemonRuntimeInfo(stateDir);
+    if (live !== null && (args.booleans.has('ensure') || (requestedPort !== 0 && live.port === requestedPort)) && (await isDaemonRunning(stateDir))) {
+      io.stdout(`T3 Tool Gateway UI: http://${urlHost(live.host)}:${live.port}/ (already running; pid ${live.pid})\n`);
+      return 0;
+    }
     const { startGatewayAppServer } = await import('./app/server.ts');
-    const handle = await startGatewayAppServer({ stateDir: stateDirOf(args), ...(port !== undefined ? { port } : {}) });
+    const handle = await startGatewayAppServer({ stateDir, ...(port !== undefined ? { port } : {}) });
     // Built from host and port only: handle.url or the handle's tokens must never reach the terminal.
-    const host = handle.host.includes(':') ? `[${handle.host}]` : handle.host;
-    io.stdout(`T3 Tool Gateway UI: http://${host}:${handle.port}/\nPress Ctrl+C to stop.\n`);
+    io.stdout(`T3 Tool Gateway UI: http://${urlHost(handle.host)}:${handle.port}/\nPress Ctrl+C to stop.\n`);
     await waitForSignal();
     await handle.close();
     return 0;
@@ -370,6 +454,8 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
 
   policy: async (args, io) => {
     const mode = args.values.get('approval-mode');
+    if (mode !== undefined && args.booleans.has('toggle')) throw new UsageError('Use --approval-mode or --toggle, not both.');
+    if (args.booleans.has('toggle')) return togglePolicy(args, io);
     if (mode !== undefined && !isApprovalMode(mode)) throw new UsageError(`--approval-mode must be one of: ${APPROVAL_MODES.join(', ')}.`);
     if (mode !== undefined) {
       const live = await requestDaemonApi(stateDirOf(args), 'POST', '/api/v1/policy/approval-mode', { approvalMode: mode });
@@ -483,6 +569,26 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       printJson(io, { packId, removed: true });
       return 0;
     });
+  },
+
+  service: async (args, io) => {
+    const action = args.positionals[0];
+    if (!isServiceAction(action)) throw new UsageError(`service needs one of: ${SERVICE_ACTIONS.join(', ')}.`);
+    const rawPort = args.values.get('port');
+    const port = rawPort === undefined ? undefined : parseInteger('port', rawPort, 1, 65_535);
+    const nodeBin = args.values.get('node-bin');
+    if (nodeBin !== undefined && nodeBin.trim() === '') throw new UsageError('--node-bin needs a path.');
+    const service = await import('./service/index.ts');
+    const options = {
+      stateDir: stateDirOf(args),
+      dryRun: args.booleans.has('dry-run'),
+      ...(port !== undefined ? { port } : {}),
+      ...(nodeBin !== undefined ? { nodeBin } : {}),
+    };
+    const run = { install: service.installGatewayService, uninstall: service.uninstallGatewayService, status: service.getGatewayServiceStatus }[action];
+    const result = await run(options);
+    printJson(io, result);
+    return result.ok ? 0 : 1;
   },
 
   stop: async (args, io) => {

@@ -4,6 +4,7 @@
  */
 import { randomBytes } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { hostname } from 'node:os';
 import {
   GATEWAY_VERSION,
   isApprovalMode,
@@ -232,6 +233,8 @@ const ROUTES: readonly Route[] = [
       version: GATEWAY_VERSION,
       approvalMode: ctx.engine.getPolicy().approvalMode,
       stateDir: ctx.engine.stateDir,
+      hostname: hostname(),
+      platform: ctx.engine.platform,
     }),
   },
   {
@@ -471,6 +474,28 @@ function decodeSegments(pathname: string): string[] {
   }
 }
 
+/** Same artwork as assets/icon.svg, inlined so the daemon serves it without reading files. */
+const ICON_SVG = [
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">',
+  '  <rect width="64" height="64" rx="14" fill="#0F172A"/>',
+  '  <rect x="6" y="6" width="52" height="52" rx="10" stroke="#38BDF8" stroke-width="2.5" opacity="0.5"/>',
+  '  <circle cx="22" cy="22" r="5" fill="#38BDF8"/>',
+  '  <circle cx="42" cy="22" r="5" fill="#A78BFA"/>',
+  '  <circle cx="32" cy="43" r="6" fill="#34D399"/>',
+  '  <path d="M25.5 26L30 37.5M38.5 26L34 37.5M27 22H37" stroke="#E2E8F0" stroke-width="2.5" stroke-linecap="round"/>',
+  '</svg>',
+  '',
+].join('\n');
+
+/** The guard has already set the security headers and refused CORS. */
+function serveIcon(res: ServerResponse, method: string): void {
+  res.writeHead(200, {
+    'Content-Type': 'image/svg+xml; charset=utf-8',
+    'Content-Length': Buffer.byteLength(ICON_SVG),
+  });
+  res.end(method === 'HEAD' ? undefined : ICON_SVG);
+}
+
 function serveDashboard(ctx: ApiContext, res: ServerResponse): void {
   const nonce = randomBytes(18).toString('base64');
   applySecurityHeaders(res, { nonce });
@@ -502,6 +527,11 @@ export async function handleGatewayRequest(ctx: ApiContext, req: IncomingMessage
     if (url.pathname === '/' || url.pathname === '/index.html') {
       if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
       serveDashboard(ctx, res);
+      return;
+    }
+    if (url.pathname === '/icon.svg') {
+      if (method !== 'GET' && method !== 'HEAD') throw new HttpError(405, 'Method not allowed');
+      serveIcon(res, method);
       return;
     }
     if (url.pathname === '/favicon.ico') {

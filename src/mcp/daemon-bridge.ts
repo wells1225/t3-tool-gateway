@@ -3,11 +3,13 @@
  *
  * Contract with the daemon:
  *   <stateDir>/run/daemon.json   DaemonRuntimeInfo; `host` must be 127.0.0.1
- *   <stateDir>/auth.token        64 hex chars, sent only as `Authorization: Bearer` on POSTs
+ *   <stateDir>/auth.token        64 hex chars, sent only as `Authorization: Bearer` on API requests,
+ *                                never on the health probe
  *   GET  /api/v1/health          any HTTP answer means a daemon owns the port
  *   POST /api/v1/mcp-dispatch    body { tool, args, clientSessionId?, projectPath?, threadId? },
  *                                2xx body is dispatchGatewayMcpTool's { ok, result, isError }
  *   POST /api/v1/emergency-stop  body { reason }
+ *   GET  /api/v1/policy          no body; read-only API calls send none
  *
  * `{ reachable: false }` means no daemon answered, so the caller may run the call itself.
  * Once a daemon has answered, every failure is fail-closed: the call is never re-run locally,
@@ -226,7 +228,7 @@ function errorDetail(body: string, token: string): string {
 
 async function sendToDaemon(
   stateDir: string,
-  method: 'POST' | 'DELETE',
+  method: 'GET' | 'POST' | 'DELETE',
   path: string,
   payload: unknown,
   timeoutMs: number,
@@ -248,7 +250,7 @@ async function sendToDaemon(
     };
   }
 
-  const body = payload === undefined ? undefined : JSON.stringify(payload);
+  const body = method === 'GET' || payload === undefined ? undefined : JSON.stringify(payload);
   const headers: Record<string, string> = {
     Authorization: `Bearer ${token}`,
     Accept: 'application/json',
@@ -297,7 +299,7 @@ export type DaemonApiOutcome =
 
 export async function requestDaemonApi(
   stateDir: string,
-  method: 'POST' | 'DELETE',
+  method: 'GET' | 'POST' | 'DELETE',
   path: string,
   payload?: unknown,
   timeoutMs = 30_000,

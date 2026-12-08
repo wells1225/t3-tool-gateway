@@ -673,6 +673,62 @@ test('cli policy, pack, presets, and the external server lifecycle', SLOW, async
   assert.equal((await cli(['mcp-add', '--id', 'both', '--title', 'B', '--command', 'x', '--url', 'http://127.0.0.1:1/', '--state-dir', stateDir])).code, 2);
 });
 
+test('cli policy --toggle flips the policy file when no daemon runs, and leaves a corrupt one alone', SLOW, async (t) => {
+  const stateDir = tempDir(t);
+  const off = await cli(['policy', '--toggle', '--state-dir', stateDir]);
+  assert.equal(off.code, 0, off.stderr);
+  assert.equal(off.json().approvalMode, 'auto-allow-guarded');
+  assert.equal(off.json().previousMode, 'risk-tiered');
+  assert.equal(off.json().viaDaemon, undefined);
+  const on = await cli(['policy', '--toggle', '--state-dir', stateDir]);
+  assert.equal(on.json().approvalMode, 'risk-tiered');
+  assert.equal(on.json().previousMode, 'auto-allow-guarded');
+  assert.equal((await cli(['policy', '--state-dir', stateDir])).json().approvalMode, 'risk-tiered');
+
+  // Guessing a mode for a corrupt policy could switch approvals off, so the owner picks one explicitly.
+  const policyPath = join(stateDir, 'policy.json');
+  writeFileSync(policyPath, '{ not json');
+  const corrupt = await cli(['policy', '--toggle', '--state-dir', stateDir]);
+  assert.equal(corrupt.code, 1);
+  assert.equal(corrupt.json().updated, false);
+  assert.match(corrupt.json().error, /--approval-mode/);
+  assert.equal(readFileSync(policyPath, 'utf8'), '{ not json');
+});
+
+test('cli service validates its action and flags, and --dry-run reports a plan without writing anything', SLOW, async (t) => {
+  const stateDir = tempDir(t);
+  const status = await cli(['service', 'status', '--dry-run', '--state-dir', stateDir]);
+  assert.equal(status.code, 0, status.stderr);
+  assert.equal(status.json().ok, true);
+  assert.equal(status.json().action, 'status');
+  assert.equal(status.json().dryRun, true);
+  assert.equal(status.json().platform, process.platform);
+
+  const install = await cli(['service', 'install', '--dry-run', '--port', '47920', '--state-dir', stateDir]);
+  assert.equal(install.code, 0, install.stderr);
+  const plan = install.json();
+  assert.equal(plan.ok, true);
+  assert.equal(plan.action, 'install');
+  assert.equal(plan.dryRun, true);
+  assert.deepEqual(plan.filesWritten, []);
+  assert.equal(typeof plan.servicePath, 'string');
+  assert.ok(Array.isArray(plan.commands) && plan.commands.length > 0);
+  assert.deepEqual(readdirSync(stateDir), [], 'a dry run writes nothing');
+
+  for (const bad of [
+    ['service', 'bogus'],
+    ['service'],
+    ['service', 'install', 'extra'],
+    ['service', 'install', '--port', '0'],
+    ['service', 'install', '--port', '65536'],
+    ['service', 'install', '--node-bin', ' '],
+  ]) {
+    const out = await cli([...bad, '--dry-run', '--state-dir', stateDir]);
+    assert.equal(out.code, 2, bad.join(' '));
+    assert.equal(out.stdout, '');
+  }
+});
+
 test('cli rejects unknown flags and --flag=value with exit 2 without echoing values', SLOW, async (t) => {
   const stateDir = tempDir(t);
   const unknown = await cli(['search', 'ocr', '--bogus', '1', '--state-dir', stateDir]);
