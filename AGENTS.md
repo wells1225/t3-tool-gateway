@@ -11,8 +11,8 @@ All test runs cap worker concurrency at 2 (`scripts/run-tests.mjs` enforces `--t
 - Run one unit test file: `node scripts/run-tests.mjs test/<file>.test.ts`
 - Full check (merge step or main thread only): `node scripts/run-tests.mjs`
 - Run 5-tool stdio MCP server: `node src/cli.ts mcp` (pass `--standalone` to skip the daemon bridge)
-- Run loopback Web UI and approval daemon: `node src/cli.ts app --port 47920`
-- CLI commands (`--flag value` only; unknown flags and `--flag=value` exit 2): `search`, `describe`, `call`, `status`, `policy`, `pack`, `presets`, `mcp-add`, `mcp-sync`, `mcp-remove`, `stop`, `help`.
+- Run loopback Web UI and approval daemon: `node src/cli.ts app --port 47920` (pass `--ensure` to reuse any live daemon for the state dir)
+- CLI commands (`--flag value` only; unknown flags and `--flag=value` exit 2): `search`, `describe`, `call`, `status`, `policy`, `pack`, `presets`, `mcp-add`, `mcp-sync`, `mcp-remove`, `service`, `stop`, `help`.
 
 ## Rules enforced by tests (do not weaken)
 

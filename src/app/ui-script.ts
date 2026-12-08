@@ -135,6 +135,7 @@ export const DASHBOARD_SCRIPT = String.raw`
   function renderHeader() {
     var mode = state.policy ? state.policy.approvalMode : 'risk-tiered';
     var text = MODE_TEXT[mode] || MODE_TEXT['risk-tiered'];
+    document.querySelector('.topbar').dataset.mode = MODE_TEXT[mode] ? mode : 'risk-tiered';
     var sw = byId('approval-switch');
     sw.setAttribute('aria-checked', mode === 'auto-allow-guarded' ? 'false' : 'true');
     byId('switch-title').textContent = text.title;
@@ -212,6 +213,18 @@ export const DASHBOARD_SCRIPT = String.raw`
   }
   setInterval(tick, 1000);
 
+  function t3Badges(ctx) {
+    if (!ctx || typeof ctx !== 'object') return null;
+    var items = [['T3 Project', ctx.projectTitle], ['Thread', ctx.threadTitle || ctx.threadId], ['Branch', ctx.branch]]
+      .filter(function (item) { return typeof item[1] === 'string' && item[1] !== ''; });
+    if (items.length === 0) return null;
+    return h('div', { className: 't3-context-badges' }, items.map(function (item) {
+      return h('span', { className: 'badge', title: item[0] + ': ' + item[1] }, [
+        h('span', { className: 'muted', text: item[0] }),
+        h('span', { text: item[1] })
+      ]);
+    }));
+  }
   function pendingCard(rec) {
     var args = rec.summaryArgs || {};
     return h('div', { className: 'card pending' }, [
@@ -222,6 +235,7 @@ export const DASHBOARD_SCRIPT = String.raw`
         countdown(rec.expiresAt)
       ]),
       h('p', { text: rec.reason }),
+      t3Badges(args.t3Context),
       kv([
         ['Pack', rec.packId],
         ['Session', rec.clientSessionId],
@@ -274,6 +288,7 @@ export const DASHBOARD_SCRIPT = String.raw`
         h('span', { className: 'mono', text: r.toolId }),
         riskPill(r.risk),
         h('span', { className: 'grow muted small', text: detail }),
+        t3Badges((r.summaryArgs || {}).t3Context),
         h('span', { className: 'muted small', text: time(r.decidedAt || r.expiredAt || r.createdAt) })
       ]);
     }));
@@ -661,6 +676,11 @@ export const DASHBOARD_SCRIPT = String.raw`
       renderAudit();
     }).catch(showError);
   };
+  function t3RuntimeText(t3) {
+    if (!t3 || !t3.detected) return 'T3 Code not detected';
+    return (t3.running ? 'T3 Code running' : 'T3 Code installed, not running') +
+      (typeof t3.serverVersion === 'string' && t3.serverVersion !== '' ? ' (v' + t3.serverVersion + ')' : '');
+  }
   function refreshHealth() {
     state.healthLoaded = true;
     var button = byId('health-refresh');
@@ -668,7 +688,7 @@ export const DASHBOARD_SCRIPT = String.raw`
     fill(byId('health-cards'), empty('Checking host capabilities…'));
     api('GET', '/api/v1/status').then(function (s) {
       byId('health-summary').textContent = s.platform + ' on ' + s.hostname + ' · ' + s.enabledTools + ' of ' +
-        s.totalTools + ' tools enabled · state in ' + s.stateDir;
+        s.totalTools + ' tools enabled · state in ' + s.stateDir + ' · ' + t3RuntimeText(s.t3Runtime);
       fill(byId('health-cards'), s.capabilities.length === 0 ? empty('No capability probes for this platform.') : s.capabilities.map(function (c) {
         return h('div', { className: 'card' }, [
           h('div', { className: 'card-head' }, [
@@ -694,8 +714,10 @@ export const DASHBOARD_SCRIPT = String.raw`
     ['policy', 'approvals', 'tools', 'servers'].forEach(scheduleRefresh);
     if (state.auditLoaded) scheduleRefresh('audit');
   }
+  var events = null;
   function connectEvents() {
     var es = new EventSource('/api/v1/events');
+    events = es;
     es.addEventListener('open', function () { setDot(true); refreshAll(); });
     es.addEventListener('error', function () { setDot(false); });
     es.addEventListener('approval', function () { scheduleRefresh('approvals'); });
@@ -708,7 +730,28 @@ export const DASHBOARD_SCRIPT = String.raw`
     });
   }
 
+  function loadHostChip() {
+    api('GET', '/api/v1/health').then(function (info) {
+      var label = [info.hostname, info.platform].filter(function (v) { return typeof v === 'string' && v !== ''; }).join(' · ');
+      var chip = byId('host-chip');
+      chip.textContent = label;
+      chip.title = 'Gateway host: ' + label;
+      chip.hidden = label === '';
+    }).catch(function () { /* the chip stays hidden */ });
+  }
+  // A phone or a backgrounded tab can drop the event stream; catch up when the page is shown again.
+  function resume() {
+    if (document.visibilityState === 'hidden') return;
+    scheduleRefresh('policy');
+    scheduleRefresh('approvals');
+    if (events === null || events.readyState === 2) connectEvents();
+  }
+  document.addEventListener('visibilitychange', resume);
+  window.addEventListener('pageshow', resume);
+  window.addEventListener('online', resume);
+
   syncTransportFields();
+  loadHostChip();
   renderApprovals();
   ['policy', 'approvals', 'tools', 'servers'].forEach(function (kind) { refreshers[kind](); });
   var initialTab = location.hash.slice(1);

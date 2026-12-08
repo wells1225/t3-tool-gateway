@@ -7,15 +7,18 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import test from 'node:test';
+import { after, before, test } from 'node:test';
+import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { BUILTIN_TOOL_DESCRIPTORS, GATEWAY_MCP_TOOLS, GATEWAY_VERSION, MCP_PROTOCOL_VERSION, unsafePackId } from '../src/contracts/index.ts';
 import type { ExternalMcpServerConfig, ExternalMcpTransport } from '../src/contracts/index.ts';
 import { GatewayEngine } from '../src/gateway/index.ts';
 import { McpFrameDecoder } from '../src/runtime/index.ts';
-import { McpStdioServer, dispatchViaDaemon } from '../src/mcp/index.ts';
+import { McpStdioServer, dispatchViaDaemon, parseT3ThreadId, threadIdFromEnv } from '../src/mcp/index.ts';
 import type { FrameFormat } from '../src/mcp/index.ts';
+import { startGatewayAppServer } from '../src/app/index.ts';
 import { runCli } from '../src/cli.ts';
+import { T3_EXPECTED_CONTEXT, T3_THREAD_ID, createT3Home } from './fixtures/t3-home.ts';
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const FIXTURE = join(REPO_ROOT, 'test', 'fixtures', 'fake-mcp-server.mjs');
@@ -24,10 +27,29 @@ const INSTALLER = join(REPO_ROOT, 'scripts', 'install-t3.mjs');
 const GATEWAY_TOOL_NAMES = ['tool_search', 'tool_describe', 'tool_call', 'tool_request', 'tool_status'];
 const SLOW = { timeout: 120_000 };
 
+// Isolate from any ambient T3 Code session so tests never read the host's real ~/.t3 or thread ID.
+let isolatedT3Home = '';
+const savedT3Env: Record<string, string | undefined> = {};
+before(() => {
+  isolatedT3Home = realpathSync(mkdtempSync(join(tmpdir(), 't3gw-empty-t3-')));
+  for (const key of ['T3CODE_HOME', 'T3CODE_THREAD_ID', 'T3_THREAD_ID']) {
+    savedT3Env[key] = process.env[key];
+    delete process.env[key];
+  }
+  process.env['T3CODE_HOME'] = isolatedT3Home;
+});
+after(() => {
+  for (const [key, value] of Object.entries(savedT3Env)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  if (isolatedT3Home) rmSync(isolatedT3Home, { recursive: true, force: true });
+});
+
 type Json = Record<string, any>;
 
 /** realpath: safe-fs refuses symlinked ancestors such as macOS /var. */
-function tempDir(t: test.TestContext, prefix = 't3gw-mcp-'): string {
+function tempDir(t: TestContext, prefix = 't3gw-mcp-'): string {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), prefix)));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   return dir;
@@ -58,6 +80,12 @@ async function registerFake(stateDir: string, server: ExternalMcpServerConfig): 
   }
 }
 
+interface ClientOptions {
+  readonly stateDir: string;
+  readonly preferDaemon?: boolean;
+  readonly threadId?: string;
+}
+
 class McpTestClient {
   readonly input = new PassThrough();
   readonly output = new PassThrough();
@@ -69,9 +97,15 @@ class McpTestClient {
   #nextId = 1;
   readonly format: FrameFormat;
 
-  constructor(format: FrameFormat, options: { readonly stateDir: string; readonly preferDaemon?: boolean }) {
+  constructor(format: FrameFormat, options: ClientOptions) {
     this.format = format;
-    this.server = new McpStdioServer({ input: this.input, output: this.output, stateDir: options.stateDir, preferDaemon: options.preferDaemon ?? false });
+    this.server = new McpStdioServer({
+      input: this.input,
+      output: this.output,
+      stateDir: options.stateDir,
+      preferDaemon: options.preferDaemon ?? false,
+      ...(options.threadId !== undefined ? { threadId: options.threadId } : {}),
+    });
     this.output.on('data', (chunk: Buffer) => {
       this.#rawChunks.push(chunk);
       for (const message of this.#decoder.push(chunk) as Json[]) {
@@ -128,7 +162,7 @@ class McpTestClient {
   }
 }
 
-function openClient(t: test.TestContext, format: FrameFormat, options: { readonly stateDir: string; readonly preferDaemon?: boolean }): McpTestClient {
+function openClient(t: TestContext, format: FrameFormat, options: ClientOptions): McpTestClient {
   const client = new McpTestClient(format, options);
   t.after(() => client.close());
   return client;
@@ -369,7 +403,7 @@ interface MockReply {
   readonly body: unknown;
 }
 
-async function startMockDaemon(t: test.TestContext, reply: (request: SeenRequest) => MockReply): Promise<{ port: number; seen: SeenRequest[] }> {
+async function startMockDaemon(t: TestContext, reply: (request: SeenRequest) => MockReply): Promise<{ port: number; seen: SeenRequest[] }> {
   const seen: SeenRequest[] = [];
   const server = createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -511,6 +545,67 @@ test('stdio server routes tools/call to the daemon and never re-runs a refused c
   assert.equal(existsSync(join(stateDir, 'artifacts')), false, 'no embedded engine was started');
 });
 
+test('T3 thread ids are trimmed, capped at 256 characters, and fall back from T3CODE_THREAD_ID to T3_THREAD_ID', () => {
+  assert.equal(parseT3ThreadId('  thread-1  '), 'thread-1');
+  assert.equal(parseT3ThreadId('   '), undefined);
+  assert.equal(parseT3ThreadId(42), undefined);
+  assert.equal(parseT3ThreadId('x'.repeat(256)), 'x'.repeat(256));
+  assert.equal(parseT3ThreadId('x'.repeat(257)), undefined);
+  assert.equal(threadIdFromEnv({ T3CODE_THREAD_ID: 'primary', T3_THREAD_ID: 'fallback' }), 'primary');
+  assert.equal(threadIdFromEnv({ T3CODE_THREAD_ID: ' ', T3_THREAD_ID: 'fallback' }), 'fallback');
+  assert.equal(threadIdFromEnv({}), undefined);
+});
+
+test('stdio server tags gated daemon calls with its T3 Code thread from the option or the environment', SLOW, async (t) => {
+  const stateDir = tempDir(t);
+  await registerFake(stateDir, fakeServer('fake'));
+  const t3 = createT3Home(t);
+  const engine = new GatewayEngine({ stateDir, interactiveApprovals: true, t3ContextResolver: t3.resolver });
+  const daemon = await startGatewayAppServer({ engine, port: 0 });
+  t.after(async () => {
+    await daemon.close();
+    await engine.dispose();
+  });
+  const saved = { T3CODE_THREAD_ID: process.env['T3CODE_THREAD_ID'], T3_THREAD_ID: process.env['T3_THREAD_ID'] };
+  t.after(() => {
+    for (const [name, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  });
+
+  /** Open a client, make one gated call through the live daemon, deny its card, and return the card's T3 context. */
+  const cardContext = async (threadId?: string): Promise<unknown> => {
+    const client = openClient(t, 'ndjson', { stateDir, preferDaemon: true, ...(threadId !== undefined ? { threadId } : {}) });
+    await client.initialize();
+    const reply = client.callTool('tool_call', { toolId: 'fake.browser_click', args: {}, reason: 'test' });
+    let card = engine.listPendingApprovals()[0];
+    for (let tries = 0; card === undefined && tries < 200; tries++) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      card = engine.listPendingApprovals()[0];
+    }
+    assert.ok(card, 'the gated call reached the daemon as a pending approval');
+    assert.equal(engine.decideApproval(card.id, { action: 'deny', reason: 'test' }).ok, true);
+    assert.equal((await reply).payload['denyCode'], 'APPROVAL_DENIED');
+    await client.close();
+    return card.summaryArgs.t3Context;
+  };
+
+  // The constructor option wins over the environment.
+  process.env['T3CODE_THREAD_ID'] = 'thread-the-option-overrides';
+  delete process.env['T3_THREAD_ID'];
+  assert.deepEqual(await cardContext(T3_THREAD_ID), T3_EXPECTED_CONTEXT);
+
+  // Without the option, T3CODE_THREAD_ID is read (and trimmed) when the server is built.
+  process.env['T3CODE_THREAD_ID'] = `  ${T3_THREAD_ID}  `;
+  assert.deepEqual(await cardContext(), T3_EXPECTED_CONTEXT);
+
+  // T3_THREAD_ID is the fallback name.
+  delete process.env['T3CODE_THREAD_ID'];
+  process.env['T3_THREAD_ID'] = T3_THREAD_ID;
+  assert.deepEqual(await cardContext(), T3_EXPECTED_CONTEXT);
+});
+
 test('cli stop reaches the daemon and exits non-zero when it refuses', SLOW, async (t) => {
   const stateDir = tempDir(t);
   const idle = await cli(['stop', '--state-dir', stateDir]);
@@ -596,6 +691,62 @@ test('cli policy, pack, presets, and the external server lifecycle', SLOW, async
   assert.equal((await cli(['mcp-remove', 'fakecli', '--state-dir', stateDir])).json().removed, true);
   assert.equal((await cli(['mcp-remove', 'fakecli', '--state-dir', stateDir])).code, 1);
   assert.equal((await cli(['mcp-add', '--id', 'both', '--title', 'B', '--command', 'x', '--url', 'http://127.0.0.1:1/', '--state-dir', stateDir])).code, 2);
+});
+
+test('cli policy --toggle flips the policy file when no daemon runs, and leaves a corrupt one alone', SLOW, async (t) => {
+  const stateDir = tempDir(t);
+  const off = await cli(['policy', '--toggle', '--state-dir', stateDir]);
+  assert.equal(off.code, 0, off.stderr);
+  assert.equal(off.json().approvalMode, 'auto-allow-guarded');
+  assert.equal(off.json().previousMode, 'risk-tiered');
+  assert.equal(off.json().viaDaemon, undefined);
+  const on = await cli(['policy', '--toggle', '--state-dir', stateDir]);
+  assert.equal(on.json().approvalMode, 'risk-tiered');
+  assert.equal(on.json().previousMode, 'auto-allow-guarded');
+  assert.equal((await cli(['policy', '--state-dir', stateDir])).json().approvalMode, 'risk-tiered');
+
+  // Guessing a mode for a corrupt policy could switch approvals off, so the owner picks one explicitly.
+  const policyPath = join(stateDir, 'policy.json');
+  writeFileSync(policyPath, '{ not json');
+  const corrupt = await cli(['policy', '--toggle', '--state-dir', stateDir]);
+  assert.equal(corrupt.code, 1);
+  assert.equal(corrupt.json().updated, false);
+  assert.match(corrupt.json().error, /--approval-mode/);
+  assert.equal(readFileSync(policyPath, 'utf8'), '{ not json');
+});
+
+test('cli service validates its action and flags, and --dry-run reports a plan without writing anything', SLOW, async (t) => {
+  const stateDir = tempDir(t);
+  const status = await cli(['service', 'status', '--dry-run', '--state-dir', stateDir]);
+  assert.equal(status.code, 0, status.stderr);
+  assert.equal(status.json().ok, true);
+  assert.equal(status.json().action, 'status');
+  assert.equal(status.json().dryRun, true);
+  assert.equal(status.json().platform, process.platform);
+
+  const install = await cli(['service', 'install', '--dry-run', '--port', '47920', '--state-dir', stateDir]);
+  assert.equal(install.code, 0, install.stderr);
+  const plan = install.json();
+  assert.equal(plan.ok, true);
+  assert.equal(plan.action, 'install');
+  assert.equal(plan.dryRun, true);
+  assert.deepEqual(plan.filesWritten, []);
+  assert.equal(typeof plan.servicePath, 'string');
+  assert.ok(Array.isArray(plan.commands) && plan.commands.length > 0);
+  assert.deepEqual(readdirSync(stateDir), [], 'a dry run writes nothing');
+
+  for (const bad of [
+    ['service', 'bogus'],
+    ['service'],
+    ['service', 'install', 'extra'],
+    ['service', 'install', '--port', '0'],
+    ['service', 'install', '--port', '65536'],
+    ['service', 'install', '--node-bin', ' '],
+  ]) {
+    const out = await cli([...bad, '--dry-run', '--state-dir', stateDir]);
+    assert.equal(out.code, 2, bad.join(' '));
+    assert.equal(out.stdout, '');
+  }
 });
 
 test('cli rejects unknown flags and --flag=value with exit 2 without echoing values', SLOW, async (t) => {
