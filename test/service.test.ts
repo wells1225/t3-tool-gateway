@@ -96,7 +96,7 @@ describe('pure install plans', () => {
     assert.match(xml, /a&amp;b &lt;c&gt; &quot;d&quot; &apos;e&apos;/);
     assert.doesNotMatch(xml, /&(?!amp;|lt;|gt;|quot;|apos;)/, 'every & starts an entity');
     assert.match(xml, /<key>RunAtLoad<\/key>\s*<true\/>/);
-    assert.match(xml, /<key>KeepAlive<\/key>\s*<true\/>/);
+    assert.match(xml, /<key>KeepAlive<\/key>\s*<dict>\s*<key>SuccessfulExit<\/key>\s*<false\/>\s*<\/dict>/);
     assert.match(xml, /<key>EnvironmentVariables<\/key>\s*<dict>\s*<key>PATH<\/key>/);
     assert.ok(xml.includes(LAUNCHD_PATH), 'PATH includes Homebrew and system dirs');
     const args = [...xml.matchAll(/<string>([^<]*)<\/string>/g)].map((match) => match[1]);
@@ -135,7 +135,8 @@ describe('pure install plans', () => {
     assert.match(unit.content, /^WantedBy=default\.target$/m);
     assert.deepEqual(flat(plan.commands), [
       ['systemctl', '--user', 'daemon-reload'],
-      ['systemctl', '--user', 'enable', '--now', 't3-tool-gateway.service'],
+      ['systemctl', '--user', 'enable', 't3-tool-gateway.service'],
+      ['systemctl', '--user', 'restart', 't3-tool-gateway.service'],
     ]);
   });
 
@@ -335,7 +336,13 @@ describe('install and uninstall converge', () => {
       assert.equal(status.installed, true);
       assert.equal(status.daemonRunning, false);
       assert.equal(status.daemonPort, undefined);
-      assert.deepEqual(calls, platform === 'win32' ? [['schtasks.exe', '/Query', '/TN', 'T3ToolGateway']] : []);
+      const expectedQuery =
+        platform === 'win32'
+          ? [['schtasks.exe', '/Query', '/TN', 'T3ToolGateway']]
+          : platform === 'darwin'
+            ? [['launchctl', 'print', 'gui/501/com.t3code.tool-gateway']]
+            : [['systemctl', '--user', 'is-enabled', 't3-tool-gateway.service']];
+      assert.deepEqual(calls, expectedQuery);
 
       calls.length = 0;
       const removed = await uninstallGatewayService(ops);
@@ -370,16 +377,18 @@ describe('install and uninstall converge', () => {
     assert.ok(ok.notes.some((note) => note.startsWith('Ignored: `launchctl bootout')));
   });
 
-  test('Windows status reports a task registered without its launcher files, and the reverse', async () => {
-    const root = tempRoot();
-    const registered = await getGatewayServiceStatus(opsFor('win32', root, recordingRunner(() => 0).runner));
-    assert.equal(registered.installed, false);
-    assert.ok(registered.notes.some((note) => note.includes('launcher files are missing')));
+  test('status reports a mismatch when service files and registration disagree on every platform', async () => {
+    for (const platform of PLATFORMS) {
+      const root = tempRoot();
+      const registeredOnly = await getGatewayServiceStatus(opsFor(platform, root, recordingRunner(() => 0).runner));
+      assert.equal(registeredOnly.installed, false, `${platform}: registered without files`);
+      assert.ok(registeredOnly.notes.length > 0, `${platform}: mismatch is noted`);
 
-    await installGatewayService(opsFor('win32', root, recordingRunner().runner));
-    const unregistered = await getGatewayServiceStatus(opsFor('win32', root, recordingRunner(() => 1).runner));
-    assert.equal(unregistered.installed, false);
-    assert.ok(unregistered.notes.some((note) => note.includes('not registered')));
+      await installGatewayService(opsFor(platform, root, recordingRunner().runner));
+      const filesOnly = await getGatewayServiceStatus(opsFor(platform, root, recordingRunner(() => 1).runner));
+      assert.equal(filesOnly.installed, false, `${platform}: files without registration`);
+      assert.ok(filesOnly.notes.length > 0, `${platform}: missing registration is noted`);
+    }
   });
 });
 

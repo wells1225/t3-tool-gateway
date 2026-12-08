@@ -197,11 +197,18 @@ export function powerShellLiteral(text: string): string {
 // ---------------------------------------------------------------------------
 // Pure builders, one flavor per platform
 
+interface ServiceStatusCheck {
+  readonly step: ServiceCommandStep;
+  readonly missingFilesNote: string;
+  readonly unregisteredNote: string;
+}
+
 interface ServiceFlavor {
   readonly serviceName: string;
   servicePath(config: ServiceConfig): string;
   install(config: ServiceConfig): ServiceInstallPlan;
   uninstall(config: ServiceConfig): ServiceUninstallPlan;
+  statusCheck(config: ServiceConfig): ServiceStatusCheck;
   readonly notes: readonly string[];
 }
 
@@ -245,7 +252,10 @@ ${programArguments}
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
   <key>StandardOutPath</key>
   <string>${xmlEscape(path.join(logsDir(config), 'daemon.stdout.log'))}</string>
   <key>StandardErrorPath</key>
@@ -258,7 +268,7 @@ ${programArguments}
 const darwinFlavor: ServiceFlavor = {
   serviceName: LAUNCHD_LABEL,
   servicePath: launchdPlistPath,
-  notes: ['LaunchAgent starts the daemon at login and restarts it if it exits (KeepAlive).'],
+  notes: ['LaunchAgent starts the daemon at login and restarts it after an abnormal exit (KeepAlive SuccessfulExit=false).'],
   install(config) {
     const plistPath = launchdPlistPath(config);
     const domain = `gui/${String(config.uid)}`;
@@ -281,6 +291,13 @@ const darwinFlavor: ServiceFlavor = {
       removePaths: [launchdPlistPath(config)],
       commands: [{ command: 'launchctl', args: ['bootout', launchdTarget(config)], ignoreFailure: true }],
       afterRemove: [],
+    };
+  },
+  statusCheck(config) {
+    return {
+      step: { command: 'launchctl', args: ['print', launchdTarget(config)], ignoreFailure: true },
+      missingFilesNote: 'LaunchAgent job is loaded but its plist file is missing. Reinstall to repair.',
+      unregisteredNote: 'LaunchAgent plist exists but the job is not loaded in launchd. Reinstall to repair.',
     };
   },
 };
@@ -326,7 +343,8 @@ const linuxFlavor: ServiceFlavor = {
       files: [{ path: systemdUnitPath(config), content: renderSystemdUnit(config), mode: USER_CONFIG_FILE_MODE }],
       commands: [
         { command: 'systemctl', args: ['--user', 'daemon-reload'] },
-        { command: 'systemctl', args: ['--user', 'enable', '--now', SYSTEMD_UNIT] },
+        { command: 'systemctl', args: ['--user', 'enable', SYSTEMD_UNIT] },
+        { command: 'systemctl', args: ['--user', 'restart', SYSTEMD_UNIT] },
       ],
     };
   },
@@ -337,6 +355,13 @@ const linuxFlavor: ServiceFlavor = {
       removePaths: [systemdUnitPath(config)],
       commands: [{ command: 'systemctl', args: ['--user', 'disable', '--now', SYSTEMD_UNIT], ignoreFailure: true }],
       afterRemove: [{ command: 'systemctl', args: ['--user', 'daemon-reload'], ignoreFailure: true }],
+    };
+  },
+  statusCheck() {
+    return {
+      step: { command: 'systemctl', args: ['--user', 'is-enabled', SYSTEMD_UNIT], ignoreFailure: true },
+      missingFilesNote: 'systemd reports the unit enabled but its unit file is missing. Reinstall to repair.',
+      unregisteredNote: 'systemd unit file exists but the unit is not enabled. Reinstall to repair.',
     };
   },
 };
@@ -466,6 +491,13 @@ const win32Flavor: ServiceFlavor = {
       ],
       afterRemove: [],
       stopRunningDaemonAfter: 1,
+    };
+  },
+  statusCheck() {
+    return {
+      step: { command: 'schtasks.exe', args: ['/Query', '/TN', WINDOWS_TASK_NAME], ignoreFailure: true },
+      missingFilesNote: 'The scheduled task exists but its launcher files are missing. Reinstall to repair.',
+      unregisteredNote: 'Launcher files exist but the scheduled task is not registered. Reinstall to repair.',
     };
   },
 };
@@ -715,16 +747,13 @@ export async function getGatewayServiceStatus(options: ServiceOpOptions = {}): P
   const notes: string[] = [];
   const fileInstalled = isPlainFile(servicePath);
   let installed = fileInstalled;
-  const commands: ServiceCommandStep[] = [];
-  if (config.platform === 'win32') {
-    const query: ServiceCommandStep = { command: 'schtasks.exe', args: ['/Query', '/TN', WINDOWS_TASK_NAME], ignoreFailure: true };
-    commands.push(query);
-    if (!dryRun) {
-      const registered = (options.runner ?? defaultCommandRunner)(query.command, query.args).exitCode === 0;
-      installed = fileInstalled && registered;
-      if (fileInstalled !== registered) {
-        notes.push(registered ? 'The scheduled task exists but its launcher files are missing. Reinstall to repair.' : 'Launcher files exist but the scheduled task is not registered. Reinstall to repair.');
-      }
+  const check = flavor.statusCheck(config);
+  const commands: ServiceCommandStep[] = [check.step];
+  if (!dryRun) {
+    const registered = (options.runner ?? defaultCommandRunner)(check.step.command, check.step.args).exitCode === 0;
+    installed = fileInstalled && registered;
+    if (fileInstalled !== registered) {
+      notes.push(registered ? check.missingFilesNote : check.unregisteredNote);
     }
   }
   const daemonRunning = await isDaemonRunning(config.stateDir);
