@@ -2,20 +2,44 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import type { IncomingHttpHeaders } from 'node:http';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import test from 'node:test';
+import { after, before, test } from 'node:test';
+import type { TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Script } from 'node:vm';
 import { startGatewayAppServer } from '../src/app/index.ts';
 import { runCli } from '../src/cli.ts';
 import { unsafePackId } from '../src/contracts/index.ts';
+import { GatewayEngine } from '../src/gateway/engine.ts';
 import type { GatewayAppHandle } from '../src/gateway/engine.ts';
 import { dispatchViaDaemon } from '../src/mcp/index.ts';
+import { T3_EXPECTED_CONTEXT, T3_EXPECTED_RUNTIME, T3_THREAD_ID, createT3Home } from './fixtures/t3-home.ts';
+import type { T3HomeFixture } from './fixtures/t3-home.ts';
 
 const FIXTURE = join(dirname(fileURLToPath(import.meta.url)), 'fixtures', 'fake-mcp-server.mjs');
+const ICON_ASSET = join(dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'icon.svg');
 const FAKE_PACK = 'fakemcp';
 const FAKE_TOOL = `${FAKE_PACK}.whoami`;
+
+// Keep tests hermetic when run inside a live T3 Code session (never read the host's real ~/.t3).
+let isolatedT3Home = '';
+const savedT3Env: Record<string, string | undefined> = {};
+before(() => {
+  isolatedT3Home = realpathSync(mkdtempSync(join(tmpdir(), 't3-gw-empty-t3-')));
+  for (const key of ['T3CODE_HOME', 'T3CODE_THREAD_ID', 'T3_THREAD_ID']) {
+    savedT3Env[key] = process.env[key];
+    delete process.env[key];
+  }
+  process.env['T3CODE_HOME'] = isolatedT3Home;
+});
+after(() => {
+  for (const [key, value] of Object.entries(savedT3Env)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  if (isolatedT3Home) rmSync(isolatedT3Home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+});
 
 type Auth = 'none' | 'bearer' | 'csrf';
 
@@ -32,13 +56,13 @@ interface CallOptions {
   readonly headers?: Record<string, string>;
 }
 
-function realTempDir(t: test.TestContext): string {
+function realTempDir(t: TestContext): string {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 't3-gw-app-')));
   t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }));
   return dir;
 }
 
-async function boot(t: test.TestContext, stateDir = realTempDir(t)): Promise<GatewayAppHandle> {
+async function boot(t: TestContext, stateDir = realTempDir(t)): Promise<GatewayAppHandle> {
   const handle = await startGatewayAppServer({ stateDir, port: 0 });
   t.after(() => handle.close());
   return handle;
@@ -132,11 +156,41 @@ async function warmFakeServer(handle: GatewayAppHandle): Promise<void> {
   await setMode(handle, before);
 }
 
-async function waitForPending(handle: GatewayAppHandle, toolId: string): Promise<{ id: string }> {
+interface PendingRecord {
+  readonly id: string;
+  readonly toolId: string;
+  readonly packId: string;
+  readonly summaryArgs: { readonly t3Context?: unknown };
+}
+
+async function waitForPending(handle: GatewayAppHandle, toolId: string): Promise<PendingRecord> {
   return waitFor(async () => {
     const reply = await call(handle, 'GET', '/api/v1/approvals');
-    return (reply.json.pending as { id: string; toolId: string }[]).find((p) => p.toolId === toolId);
+    return (reply.json.pending as PendingRecord[]).find((p) => p.toolId === toolId);
   }, `pending approval for ${toolId}`);
+}
+
+/** A daemon whose engine reads T3 Code's state from the fixture home instead of the real `~/.t3`. */
+async function bootWithT3Home(t: TestContext, t3: T3HomeFixture): Promise<GatewayAppHandle> {
+  const engine = new GatewayEngine({ stateDir: realTempDir(t), interactiveApprovals: true, t3ContextResolver: t3.resolver });
+  const handle = await startGatewayAppServer({ engine, port: 0 });
+  t.after(async () => {
+    await handle.close();
+    await engine.dispose();
+  });
+  return handle;
+}
+
+async function denyPending(handle: GatewayAppHandle, id: string): Promise<void> {
+  const reply = await call(handle, 'POST', `/api/v1/approvals/${id}/decide`, { auth: 'csrf', body: { action: 'deny', reason: 'test' } });
+  assert.equal(reply.status, 200, reply.text);
+}
+
+async function cli(args: readonly string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  let stdout = '';
+  let stderr = '';
+  const code = await runCli(args, { stdout: (text) => (stdout += text), stderr: (text) => (stderr += text) });
+  return { code, stdout, stderr };
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -683,4 +737,145 @@ test('review hardening: CSRF blocks custom stdio, presets work, dashboard URLs a
     const list = (await call(handle, 'GET', '/api/v1/approvals')).json.pending as { id: string }[];
     return list.length === 0 ? true : undefined;
   }, 'pending approval cancelled on disconnect');
+});
+
+test('approval cards name the T3 Code thread, project, and branch, and status reports the T3 Code runtime', async (t) => {
+  const t3 = createT3Home(t);
+  const handle = await bootWithT3Home(t, t3);
+  await registerFakeServer(handle);
+  const gatedCall = (extra: Record<string, unknown>): Promise<Reply> =>
+    call(handle, 'POST', '/api/v1/mcp-dispatch', {
+      auth: 'bearer',
+      body: { tool: 'tool_call', args: { toolId: FAKE_TOOL, args: {} }, clientSessionId: 'test', ...extra },
+    });
+
+  // An explicit thread id is looked up in T3 Code's state database.
+  const byThread = gatedCall({ threadId: T3_THREAD_ID });
+  const threadCard = await waitForPending(handle, FAKE_TOOL);
+  assert.deepEqual(threadCard.summaryArgs.t3Context, T3_EXPECTED_CONTEXT);
+  await denyPending(handle, threadCard.id);
+  assert.equal((await byThread).json.result.denyCode, 'APPROVAL_DENIED');
+
+  // With no thread id, the project path finds the thread whose worktree holds it.
+  const byPath = gatedCall({ projectPath: join(t3.worktree, 'src') });
+  const pathCard = await waitForPending(handle, FAKE_TOOL);
+  assert.deepEqual(pathCard.summaryArgs.t3Context, T3_EXPECTED_CONTEXT);
+  await denyPending(handle, pathCard.id);
+  await byPath;
+
+  // Pack lease requests carry the same context.
+  const lease = call(handle, 'POST', '/api/v1/mcp-dispatch', {
+    auth: 'bearer',
+    body: { tool: 'tool_request', args: { packId: 'clipboard', reason: 'copy a result' }, threadId: T3_THREAD_ID },
+  });
+  const leaseCard = await waitFor(async () => {
+    const pending = (await call(handle, 'GET', '/api/v1/approvals')).json.pending as PendingRecord[];
+    return pending.find((record) => record.packId === 'clipboard');
+  }, 'pending clipboard pack lease');
+  assert.deepEqual(leaseCard.summaryArgs.t3Context, T3_EXPECTED_CONTEXT);
+  await denyPending(handle, leaseCard.id);
+  assert.equal((await lease).json.result.granted, false);
+
+  // Decided records keep the context, and a call with neither id nor path gets none.
+  const recent = (await call(handle, 'GET', '/api/v1/approvals')).json.recent as PendingRecord[];
+  assert.equal(recent.length, 3);
+  assert.ok(recent.every((record) => JSON.stringify(record.summaryArgs.t3Context) === JSON.stringify(T3_EXPECTED_CONTEXT)));
+  const anonymous = gatedCall({});
+  const anonymousCard = await waitForPending(handle, FAKE_TOOL);
+  assert.equal(anonymousCard.summaryArgs.t3Context, undefined);
+  await denyPending(handle, anonymousCard.id);
+  await anonymous;
+
+  const status = await call(handle, 'GET', '/api/v1/status?capabilities=0');
+  assert.equal(status.status, 200, status.text);
+  assert.deepEqual(status.json.t3Runtime, T3_EXPECTED_RUNTIME);
+});
+
+test('the daemon serves its SVG icon and reports host and platform on health, all behind the guard', async (t) => {
+  const handle = await boot(t);
+  const icon = await call(handle, 'GET', '/icon.svg');
+  assert.equal(icon.status, 200);
+  assert.equal(icon.headers['content-type'], 'image/svg+xml; charset=utf-8');
+  assert.equal(icon.headers['x-content-type-options'], 'nosniff');
+  assert.match(String(icon.headers['content-security-policy']), /default-src 'none'/);
+  assert.deepEqual(corsHeaders(icon.headers), []);
+  const normalize = (text: string): string => text.replace(/\r\n/g, '\n').trim();
+  assert.equal(normalize(icon.text), normalize(readFileSync(ICON_ASSET, 'utf8')));
+  const head = await call(handle, 'HEAD', '/icon.svg');
+  assert.equal(head.status, 200);
+  assert.equal(head.text, '');
+  assert.equal((await call(handle, 'POST', '/icon.svg', { auth: 'csrf', body: {} })).status, 405);
+  assert.equal((await call(handle, 'GET', '/icon.svg', { headers: { Host: 'evil.example:80' } })).status, 403);
+
+  const page = await call(handle, 'GET', '/');
+  assert.ok(page.text.includes('<link rel="icon" type="image/svg+xml" href="/icon.svg">'));
+  assert.ok(page.text.includes('content="width=device-width, initial-scale=1, viewport-fit=cover"'));
+  assert.ok(page.text.includes('<span class="badge host-badge" id="host-chip" hidden></span>'));
+  assert.ok(page.text.includes('env(safe-area-inset-top)') && page.text.includes('env(safe-area-inset-bottom)'));
+  assert.ok(page.text.includes('min-height: 100dvh') && !page.text.includes('100vh'));
+
+  const health = await call(handle, 'GET', '/api/v1/health');
+  assert.equal(health.status, 200);
+  assert.equal(health.json.hostname, hostname());
+  assert.equal(health.json.platform, handle.engine.platform);
+  assert.ok(!health.text.includes(handle.apiToken));
+});
+
+test('CLI app attaches to a live daemon on its port, or on any port with --ensure, instead of starting another', { timeout: 30_000 }, async (t) => {
+  const handle = await boot(t);
+  const stateDir = handle.engine.stateDir;
+  const expected = `T3 Tool Gateway UI: http://127.0.0.1:${handle.port}/ (already running; pid ${process.pid})\n`;
+
+  const samePort = await cli(['app', '--port', String(handle.port), '--state-dir', stateDir]);
+  assert.equal(samePort.code, 0, samePort.stderr);
+  assert.equal(samePort.stdout, expected);
+  const ensured = await cli(['app', '--port', '0', '--ensure', '--state-dir', stateDir]);
+  assert.equal(ensured.code, 0, ensured.stderr);
+  assert.equal(ensured.stdout, expected);
+  for (const out of [samePort.stdout, ensured.stdout]) {
+    assert.ok(!out.includes(handle.apiToken) && !out.includes(handle.csrfToken), 'no token reaches the terminal');
+  }
+});
+
+test('CLI policy --toggle flips a live daemon both ways and refuses to combine with --approval-mode', async (t) => {
+  const handle = await boot(t);
+  const stateDir = handle.engine.stateDir;
+  const toggle = async (): Promise<unknown> => {
+    const out = await cli(['policy', '--toggle', '--state-dir', stateDir]);
+    assert.equal(out.code, 0, out.stderr);
+    return JSON.parse(out.stdout);
+  };
+
+  assert.deepEqual(await toggle(), { approvalMode: 'auto-allow-guarded', previousMode: 'risk-tiered', updated: true, viaDaemon: true });
+  assert.equal((await call(handle, 'GET', '/api/v1/policy')).json.approvalMode, 'auto-allow-guarded');
+  assert.deepEqual(await toggle(), { approvalMode: 'risk-tiered', previousMode: 'auto-allow-guarded', updated: true, viaDaemon: true });
+  assert.equal(handle.engine.getPolicy().approvalMode, 'risk-tiered');
+  // Strict prompting counts as approvals on, so the switch turns approvals off, as in the dashboard.
+  await setMode(handle, 'strict-prompt');
+  assert.deepEqual(await toggle(), { approvalMode: 'auto-allow-guarded', previousMode: 'strict-prompt', updated: true, viaDaemon: true });
+
+  const both = await cli(['policy', '--toggle', '--approval-mode', 'risk-tiered', '--state-dir', stateDir]);
+  assert.equal(both.code, 2);
+  assert.equal(both.stdout, '');
+  assert.equal(handle.engine.getPolicy().approvalMode, 'auto-allow-guarded', 'a usage error changes nothing');
+});
+
+test('CLI call tags its approval card with the T3 Code thread from T3CODE_THREAD_ID', async (t) => {
+  const t3 = createT3Home(t);
+  const handle = await bootWithT3Home(t, t3);
+  await registerFakeServer(handle);
+  const saved = process.env['T3CODE_THREAD_ID'];
+  t.after(() => {
+    if (saved === undefined) delete process.env['T3CODE_THREAD_ID'];
+    else process.env['T3CODE_THREAD_ID'] = saved;
+  });
+  process.env['T3CODE_THREAD_ID'] = T3_THREAD_ID;
+
+  const pendingCall = cli(['call', FAKE_TOOL, '--reason', 'cli attribution', '--state-dir', handle.engine.stateDir]);
+  const card = await waitForPending(handle, FAKE_TOOL);
+  assert.deepEqual(card.summaryArgs.t3Context, T3_EXPECTED_CONTEXT);
+  await denyPending(handle, card.id);
+  const out = await pendingCall;
+  assert.equal(out.code, 1);
+  assert.equal(JSON.parse(out.stdout).denyCode, 'APPROVAL_DENIED');
 });
