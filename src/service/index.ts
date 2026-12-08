@@ -648,15 +648,20 @@ function removeFiles(paths: readonly string[], notes: string[]): { readonly remo
  * The plan's commands with a step that stops this state dir's live daemon spliced in where the
  * plan asks for one. Only a daemon whose /api/v1/health answer matches its recorded pid counts,
  * so a recycled pid is never killed. /T also ends the downstream MCP servers it started.
+ * With no launcher installed there is no service daemon to stop, so a hand-started one is left alone.
  */
 async function withDaemonStop(
   config: ServiceConfig,
   commands: readonly ServiceCommandStep[],
   stopAfter: number | undefined,
+  servicePath: string,
 ): Promise<readonly ServiceCommandStep[]> {
-  if (stopAfter === undefined || !(await isDaemonRunning(config.stateDir))) return commands;
+  if (stopAfter === undefined || !isPlainFile(servicePath) || !(await isDaemonRunning(config.stateDir))) return commands;
   const info = readDaemonRuntimeInfo(config.stateDir);
   if (info === null) return commands;
+  if (info.pid === process.pid) {
+    throw new Error('service: the running daemon is this process, so stopping it would end this command. Run it from the CLI, not through the daemon.');
+  }
   const stop: ServiceCommandStep = { command: 'taskkill.exe', args: ['/PID', String(info.pid), '/T', '/F'], ignoreFailure: true };
   return [...commands.slice(0, stopAfter), stop, ...commands.slice(stopAfter)];
 }
@@ -668,7 +673,7 @@ export async function installGatewayService(options: ServiceOpOptions = {}): Pro
   const dryRun = options.dryRun === true;
   const servicePath = flavor.servicePath(config);
   const notes = [...flavor.notes];
-  const commands = await withDaemonStop(config, plan.commands, plan.stopRunningDaemonAfter);
+  const commands = await withDaemonStop(config, plan.commands, plan.stopRunningDaemonAfter, servicePath);
   const base = { action: 'install', platform: config.platform, serviceName: plan.serviceName, dryRun, servicePath, commands } as const;
   if (dryRun) {
     notes.push('Dry run: no files were written and no commands were run.');
@@ -686,7 +691,7 @@ export async function uninstallGatewayService(options: ServiceOpOptions = {}): P
   const plan = flavor.uninstall(config);
   const dryRun = options.dryRun === true;
   const servicePath = flavor.servicePath(config);
-  const stopCommands = await withDaemonStop(config, plan.commands, plan.stopRunningDaemonAfter);
+  const stopCommands = await withDaemonStop(config, plan.commands, plan.stopRunningDaemonAfter, servicePath);
   const commands = [...stopCommands, ...plan.afterRemove];
   const base = { action: 'uninstall', platform: config.platform, serviceName: plan.serviceName, dryRun, servicePath, commands } as const;
   const notes = [...flavor.notes];
