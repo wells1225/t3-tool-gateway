@@ -1,0 +1,85 @@
+name: Deterministic security
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  merge_group:
+  push:
+    branches: [main, warden-verify-rollout]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  scan:
+    name: Warden public scanners
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Prepare trusted tools
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          fetch() {
+            curl -fsSL --retry 3 --proto '=https' --proto-redir '=https' "https://github.com/$1" -o "$2"
+            echo "$3  $2" | sha256sum -c -
+          }
+          fetch gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz leaks.tgz 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          tar -xzf leaks.tgz gitleaks
+          fetch opengrep/opengrep/releases/download/v2.1.0/opengrep_linux_x86 opengrep d6a68a84c01a3d8ee933f60847decf1b4d0fd7791a26833b32b95922baf28974
+          fetch google/osv-scanner/releases/download/v2.7.1/osv-scanner_linux_amd64 osv fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
+          chmod 755 opengrep osv
+          git init -q rules
+          git -C rules fetch -q --depth 1 https://github.com/opengrep/opengrep-rules.git f1d2b562b414783763fd02a6ed2736eaed622efa
+          git -C rules checkout -q --detach FETCH_HEAD
+      - name: Check scope and scanner settings
+        run: |
+          set -euo pipefail
+          if [[ -z "$BASE" || "$BASE" =~ ^0+$ ]]; then BASE=$(git rev-parse HEAD^); fi
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          base=$(git merge-base "$BASE" HEAD)
+          echo "BASE=$base" >> "$GITHUB_ENV"
+          if ! git diff --quiet "$base" HEAD -- ':(glob)**/.gitleaks*' ':(glob)**/.semgrepignore' ':(glob)**/.opengrepignore' ':(glob)**/osv-scanner.toml'; then
+            echo "::error::Scanner settings changed. Review these separately before updating the baseline."
+            exit 1
+          fi
+      - name: Scan all incoming commits for secrets
+        run: |
+          cd "$RUNNER_TEMP"
+          ./gitleaks git "$GITHUB_WORKSPACE" --log-opts="$BASE..$HEAD_SHA" --redact --ignore-gitleaks-allow --no-banner
+      - name: Check newly introduced code issues
+        run: |
+          rules="$RUNNER_TEMP/rules"
+          "$RUNNER_TEMP/opengrep" scan --baseline-commit "$BASE" --disable-nosem --no-git-ignore \
+            --config "$rules/generic" --config "$rules/javascript" --config "$rules/typescript" \
+            --config "$rules/python" --config "$rules/bash" --severity ERROR --error --quiet \
+            --json-output "$RUNNER_TEMP/code.json" . > /dev/null || {
+              echo "::error::OpenGrep found an error-level issue or could not complete the scan."
+              exit 1
+            }
+      - name: Compare vulnerable dependencies
+        run: |
+          set -euo pipefail
+          git worktree add --quiet --detach "$RUNNER_TEMP/base" "$BASE"
+          scan() {
+            local code=0
+            "$RUNNER_TEMP/osv" scan source -r --format json --output "$RUNNER_TEMP/$2.json" "$1" || code=$?
+            case "$code" in
+              0|1) jq -r '.results[]?.packages[]? | .package as $p | .vulnerabilities[]? | [$p.ecosystem,$p.name,.id] | @tsv' "$RUNNER_TEMP/$2.json" | LC_ALL=C sort -u > "$RUNNER_TEMP/$2.ids" ;;
+              128) : > "$RUNNER_TEMP/$2.ids" ;; # no supported dependency manifests
+              *) exit "$code" ;;
+            esac
+          }
+          scan "$RUNNER_TEMP/base" old
+          scan "$GITHUB_WORKSPACE" new
+          LC_ALL=C comm -13 "$RUNNER_TEMP/old.ids" "$RUNNER_TEMP/new.ids" > "$RUNNER_TEMP/added"
+          if test -s "$RUNNER_TEMP/added"; then
+            echo "::error::New vulnerable dependencies detected. Run osv-scanner scan source -r locally."
+            exit 1
+          fi
