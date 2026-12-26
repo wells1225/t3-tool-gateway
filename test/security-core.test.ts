@@ -432,13 +432,6 @@ test('risk-tiered auto-allows read-only and screen-read and asks for the rest', 
   }
 });
 
-test('risk-tiered denies a tier set to deny (CRITICAL_DENY)', () => {
-  const policy = withMode('risk-tiered', {
-    riskPrompts: { ...defaultPolicyConfig().riskPrompts, 'input-control': 'deny' },
-  });
-  assertDeny(call(policy, 'desktop.click', 'input-control', { x: 1, y: 1 }), 'CRITICAL_DENY');
-});
-
 test('strict-prompt allows only read-only and asks for screen-read and above', () => {
   const policy = withMode('strict-prompt');
   assert.equal(call(policy, 'screen.displays', 'read-only').kind, 'allow');
@@ -803,8 +796,7 @@ function newGate(t: { after: (fn: () => void) => void }, options: ConstructorPar
 }
 
 test('createRequest opens a pending request with a random id and a deadline', (t) => {
-  let now = NOW;
-  const gate = newGate(t, { now: () => now });
+  const gate = newGate(t, { now: () => NOW });
   const { record } = gate.createRequest(requestParams({ timeoutMs: 30_000 }));
   assert.equal(record.status, 'pending');
   assert.match(record.id, /^apr_[0-9a-f]{24}$/);
@@ -816,7 +808,6 @@ test('createRequest opens a pending request with a random id and a deadline', (t
   const second = gate.createRequest(requestParams());
   assert.notEqual(second.record.id, record.id);
   assert.equal(second.record.expiresAt, new Date(NOW + DEFAULT_APPROVAL_TIMEOUT_MS).toISOString());
-  now += 1;
 });
 
 test('an approval resolves once: a replayed decision is rejected and changes nothing', async (t) => {

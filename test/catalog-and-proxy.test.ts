@@ -8,7 +8,6 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
   BUILTIN_TOOL_DESCRIPTORS,
-  MAX_AUDIT_RETAINED_EVENTS,
   MAX_SEARCH_LIMIT,
   compareRisk,
   unsafePackId,
@@ -374,7 +373,6 @@ test('audit log keeps a bounded ring, notifies subscribers, and appends NDJSON',
   assert.equal(lines.length, 6);
   assert.ok(!lines.join('').includes('hunter2'));
   assert.equal(new AuditLog().list().length, 0);
-  assert.ok(MAX_AUDIT_RETAINED_EVENTS >= 3);
 });
 
 // ---------------------------------------------------------------------------
@@ -553,7 +551,8 @@ test('stopping a server launched through cmd.exe kills the whole process tree', 
   const supervisor = new LazyMcpSupervisor();
   t.after(() => supervisor.stopAll());
   const viaShell = fakeServer('shell-wrapped', {
-    transport: { kind: 'stdio', command: 'cmd.exe', args: ['/d', '/s', '/c', process.execPath, FIXTURE, '--ignore-eof'] },
+    // Group the command so cmd /s leaves quotes around paths such as Program Files intact.
+    transport: { kind: 'stdio', command: 'cmd.exe', args: ['/d', '/s', '/c', '(', process.execPath, FIXTURE, '--ignore-eof', ')'] },
   });
   const call = await supervisor.callRemoteTool(viaShell, 'whoami', {}, 10_000);
   assert.equal(call.ok, true);

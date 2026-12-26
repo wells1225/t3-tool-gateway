@@ -220,11 +220,7 @@ test('GET / serves the dashboard with a nonce CSP, the CSRF token, and never the
 
   const again = await call(handle, 'GET', '/');
   assert.notEqual(/'nonce-([^']+)'/.exec(String(again.headers['content-security-policy']))?.[1], nonce);
-});
 
-test('the dashboard script compiles and stays inside the CSP and XSS rules', async (t) => {
-  const handle = await boot(t);
-  const page = await call(handle, 'GET', '/');
   const script = /<script nonce="[^"]+">([\s\S]*?)<\/script>/.exec(page.text)?.[1];
   assert.ok(script !== undefined);
   assert.doesNotThrow(() => new Script(script, { filename: 'dashboard.js' }));
@@ -246,6 +242,8 @@ test('the guard refuses OPTIONS, foreign hosts and origins, and unauthenticated 
   assert.equal(health.json.ok, true);
   assert.equal(health.json.pid, process.pid);
   assert.equal(health.json.approvalMode, 'risk-tiered');
+  assert.equal(health.json.hostname, hostname());
+  assert.equal(health.json.platform, handle.engine.platform);
   assert.ok(!health.text.includes(handle.apiToken));
 
   assert.equal((await call(handle, 'GET', '/api/v1/health', { headers: { Host: 'evil.example:80' } })).status, 403);
@@ -791,7 +789,7 @@ test('approval cards name the T3 Code thread, project, and branch, and status re
   assert.deepEqual(status.json.t3Runtime, T3_EXPECTED_RUNTIME);
 });
 
-test('the daemon serves its SVG icon and reports host and platform on health, all behind the guard', async (t) => {
+test('the daemon serves its SVG icon behind the guard and links it from the dashboard', async (t) => {
   const handle = await boot(t);
   const icon = await call(handle, 'GET', '/icon.svg');
   assert.equal(icon.status, 200);
@@ -813,12 +811,6 @@ test('the daemon serves its SVG icon and reports host and platform on health, al
   assert.ok(page.text.includes('<span class="badge host-badge" id="host-chip" hidden></span>'));
   assert.ok(page.text.includes('env(safe-area-inset-top)') && page.text.includes('env(safe-area-inset-bottom)'));
   assert.ok(page.text.includes('min-height: 100dvh') && !page.text.includes('100vh'));
-
-  const health = await call(handle, 'GET', '/api/v1/health');
-  assert.equal(health.status, 200);
-  assert.equal(health.json.hostname, hostname());
-  assert.equal(health.json.platform, handle.engine.platform);
-  assert.ok(!health.text.includes(handle.apiToken));
 });
 
 test('CLI app attaches to a live daemon on its port, or on any port with --ensure, instead of starting another', { timeout: 30_000 }, async (t) => {
