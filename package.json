@@ -4,6 +4,7 @@
   "description": "Cross-platform on-demand backend tool selector, lazy MCP proxy, OS tool packs, and fail-closed approval gateway for T3 Code.",
   "type": "module",
   "private": true,
+  "license": "MIT",
   "engines": {
     "node": ">=24.0.0"
   },
