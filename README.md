@@ -60,3 +60,7 @@ node src/cli.ts stop
 
 - **Screen recording & video keyframes (`screen.record_*`, `media.*`):** install `ffmpeg` (Windows: `winget install Gyan.FFmpeg`, macOS: `brew install ffmpeg`, Linux: `sudo apt install ffmpeg`).
 - **Background desktop control without stealing your cursor:** install `cua-driver` (all OSes), `terminator-mcp-agent` (Windows), or `@steipete/peekaboo` (macOS 15+) and register them as lazy external MCP packs in the External MCPs tab.
+
+## License
+
+[MIT](LICENSE)
