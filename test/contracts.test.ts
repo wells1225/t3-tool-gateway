@@ -9,7 +9,6 @@ import {
 } from '../src/contracts/index.ts';
 
 test('static gateway MCP surface exposes exactly 5 compact tools under token budget', () => {
-  assert.equal(GATEWAY_MCP_TOOLS.length, 5);
   assert.deepEqual(
     GATEWAY_MCP_TOOLS.map((t) => t.name),
     ['tool_search', 'tool_describe', 'tool_call', 'tool_request', 'tool_status'],

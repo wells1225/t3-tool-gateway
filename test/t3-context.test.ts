@@ -58,6 +58,7 @@ function setup(t: { after: (fn: () => void) => void }, tables: readonly (keyof t
   const worktree = path.join(home, 'worktrees', 'gateway-feature');
   const dbPath = path.join(userdata, 'statev2.sqlite');
   withDb(dbPath, (db) => {
+    db.exec('BEGIN');
     for (const table of tables) db.exec(SCHEMA[table]);
     if (tables.includes('projects')) {
       const insert = db.prepare('INSERT INTO projection_projects VALUES (?, ?, ?, ?, ?, ?)');
@@ -76,6 +77,7 @@ function setup(t: { after: (fn: () => void) => void }, tables: readonly (keyof t
       const insert = db.prepare('INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, ?, ?, ?, ?)');
       insert.run('thread-v2', 'p-gateway', 'Only in v2', '{"secret":"x"}', '2026-01-01', '2026-01-01', null);
     }
+    db.exec('COMMIT');
   });
   return { home, userdata, dbPath, repo, worktree };
 }
